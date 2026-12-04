@@ -87,7 +87,7 @@ jobs:
           printf '%s\n' "${{ secrets.HETZNER_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Upload release & atomic swap with rollback
+      - name: Upload release & zero-blip Blue/Green swap
         env:
           HOST: ${{ secrets.HETZNER_HOST }}
           USER: ${{ secrets.HETZNER_USER }}
@@ -100,20 +100,28 @@ jobs:
           ssh "${USER}@${HOST}" bash -s -- "${RELEASE_DIR}" <<'EOF'
           set -euo pipefail
           RELEASE_DIR="$1"
+          UPSTREAM_FILE="/etc/caddy/api-upstream.caddy"
           CURRENT_LINK="/opt/neverbe/current"
-          PREV_TARGET=""
 
-          if [ -L "${CURRENT_LINK}" ]; then
-            PREV_TARGET="$(readlink -f "${CURRENT_LINK}")"
+          if grep -F "127.0.0.1:8081" "${UPSTREAM_FILE}" >/dev/null 2>&1; then
+            OLD_SLOT="blue"
+            TARGET_SLOT="green"
+            TARGET_PORT="8082"
+          else
+            OLD_SLOT="green"
+            TARGET_SLOT="blue"
+            TARGET_PORT="8081"
           fi
 
+          echo "Active upstream before deploy: ${OLD_SLOT}; deploying ${RELEASE_DIR} to ${TARGET_SLOT} (127.0.0.1:${TARGET_PORT})"
+
           chmod +x "${RELEASE_DIR}/api-server"
-          ln -sfn "${RELEASE_DIR}" "${CURRENT_LINK}"
-          sudo systemctl restart neverbe-api
+          ln -sfn "${RELEASE_DIR}" "/opt/neverbe/slots/${TARGET_SLOT}"
+          sudo systemctl restart "neverbe-api@${TARGET_SLOT}"
 
           HEALTHY=0
-          for i in $(seq 1 10); do
-            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+          for i in $(seq 1 15); do
+            if curl -fsS "http://127.0.0.1:${TARGET_PORT}/health" >/dev/null; then
               HEALTHY=1
               break
             fi
@@ -121,14 +129,28 @@ jobs:
           done
 
           if [ "${HEALTHY}" -ne 1 ]; then
-            echo "Health check failed! Rolling back..."
-            if [ -n "${PREV_TARGET}" ] && [ -d "${PREV_TARGET}" ]; then
-              ln -sfn "${PREV_TARGET}" "${CURRENT_LINK}"
-              sudo systemctl restart neverbe-api
-            fi
+            echo "::error::Health check failed on ${TARGET_SLOT} (127.0.0.1:${TARGET_PORT}). Keeping ${OLD_SLOT} live!"
+            sudo systemctl status "neverbe-api@${TARGET_SLOT}" --no-pager || true
+            sudo systemctl stop "neverbe-api@${TARGET_SLOT}" || true
             exit 1
           fi
 
-          ls -1dt /opt/neverbe/releases/* | tail -n +6 | xargs -r rm -rf
-          echo "Deployed ${RELEASE_DIR} successfully."
+          sudo /usr/local/bin/neverbe-switch-upstream "${TARGET_PORT}"
+          ln -sfn "${RELEASE_DIR}" "${CURRENT_LINK}"
+          sleep 2
+          sudo systemctl stop "neverbe-api@${OLD_SLOT}" || true
+
+          ACTIVE_BLUE=""
+          ACTIVE_GREEN=""
+          [ -L /opt/neverbe/slots/blue ] && ACTIVE_BLUE="$(readlink -f /opt/neverbe/slots/blue || true)"
+          [ -L /opt/neverbe/slots/green ] && ACTIVE_GREEN="$(readlink -f /opt/neverbe/slots/green || true)"
+
+          ls -1dt /opt/neverbe/releases/* 2>/dev/null | tail -n +6 | while IFS= read -r old_rel; do
+            old_real="$(readlink -f "${old_rel}" || true)"
+            if [ "${old_real}" != "${ACTIVE_BLUE}" ] && [ "${old_real}" != "${ACTIVE_GREEN}" ]; then
+              rm -rf "${old_rel}"
+            fi
+          done
+
+          echo "Deployed ${RELEASE_DIR} onto ${TARGET_SLOT} (127.0.0.1:${TARGET_PORT}) with zero downtime."
           EOF

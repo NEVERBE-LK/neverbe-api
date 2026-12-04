@@ -10,4 +10,4 @@
   - Keep `ProductionAllowedOrigins()` in `internal/config/config.go` aligned with `neverbe.lk`, `erp.neverbe.lk`, `pos.neverbe.lk` (with/without `www.`).
   - Keep in-house fraud detection in `internal/service/fraud_service.go` (no external fraud API).
   - Keep both `cost` and `shippingCost` in `POST /api/v1/web/shipping/calculate` (`internal/handler/web_settings_handler.go`).
-- **Operations & CI/CD:** See `README.md`, `.github/workflows/ci-deploy.yml`, and `deploy/neverbe-api.service`.
+- **Operations, Backups & CI/CD:** See `README.md`, `.github/workflows/ci-deploy.yml`, `.github/workflows/health-monitor.yml`, `deploy/neverbe-api@.service`, `deploy/neverbe-switch-upstream.sh`, and `deploy/neverbe-db-backup.*`.

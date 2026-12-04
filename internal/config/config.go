@@ -9,6 +9,7 @@ import (
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
+	BindAddr          string
 	Port              string
 	Env               string
 	MySQLDSN          string
@@ -85,6 +86,7 @@ func Load() Config {
 	}
 
 	return Config{
+		BindAddr:          strings.TrimSpace(os.Getenv("BIND_ADDR")),
 		Port:              getEnv("PORT", "8080"),
 		Env:               env,
 		MySQLDSN:          os.Getenv("MYSQL_DSN"),

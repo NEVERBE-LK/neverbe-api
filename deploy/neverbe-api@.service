@@ -1,0 +1,21 @@
+[Unit]
+Description=NEVERBE Go API Server (slot %i)
+After=network.target mariadb.service
+
+[Service]
+Type=simple
+User=deploy
+Group=deploy
+WorkingDirectory=/opt/neverbe
+EnvironmentFile=/etc/neverbe/api.env
+EnvironmentFile=-/etc/neverbe/slot-%i.env
+ExecStart=/opt/neverbe/slots/%i/api-server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

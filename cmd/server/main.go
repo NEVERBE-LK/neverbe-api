@@ -77,7 +77,7 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
+		Addr:              cfg.BindAddr + ":" + cfg.Port,
 		Handler:           router.New(cfg, db, r2),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -86,7 +86,7 @@ func main() {
 	}
 
 	go func() {
-		slog.Info("server listening", "port", cfg.Port, "env", cfg.Env)
+		slog.Info("server listening", "addr", srv.Addr, "port", cfg.Port, "env", cfg.Env)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("server error", "error", err)
 			os.Exit(1)

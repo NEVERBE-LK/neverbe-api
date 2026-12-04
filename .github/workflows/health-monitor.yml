@@ -1,0 +1,27 @@
+name: Public API Health Monitor
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  health-check:
+    name: Check https://api.neverbe.lk/health
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Probe production health endpoint
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            BODY="$(curl -fsS --max-time 10 https://api.neverbe.lk/health || true)"
+            if [[ "${BODY}" == *'"status":"ok"'* ]]; then
+              echo "Attempt ${attempt}: OK -> ${BODY}"
+              exit 0
+            fi
+            echo "Attempt ${attempt} failed: ${BODY}"
+            sleep 5
+          done
+          echo "::error::https://api.neverbe.lk/health failed 3 consecutive probes"
+          exit 1
