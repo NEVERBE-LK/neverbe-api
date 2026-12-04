@@ -211,6 +211,7 @@ func (s *WebCheckoutService) SendCODOTP(ctx context.Context, phone, captchaToken
 		return err
 	}
 	if err := s.msg.SendSMS(ctx, normPhone, fmt.Sprintf("Your verification code is %s. Valid for 5 minutes.", otpCode)); err != nil {
+		s.msg.RollbackLatestUnverifiedOTP(ctx, normPhone)
 		return apperror.Internal("Failed to send OTP.", err)
 	}
 	return nil

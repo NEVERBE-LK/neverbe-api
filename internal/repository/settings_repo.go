@@ -314,7 +314,7 @@ func (r *SettingsRepository) FindLatestOTP(ctx context.Context, phoneKey string)
 		`SELECT id, ref, phone, email, otp_hash, purpose, attempts, verified, verified_at, consumed, created_at, expires_at
 		 FROM otp_verifications
 		 WHERE phone = ?
-		 ORDER BY created_at DESC
+		 ORDER BY created_at DESC, id DESC
 		 LIMIT 1`,
 		phoneKey,
 	).Scan(&o.ID, &o.Ref, &o.Phone, &email, &o.OTPHash, &o.Purpose, &o.Attempts, &o.Verified, &verifiedAt, &o.Consumed, &createdAt, &expiresAt)
@@ -385,6 +385,15 @@ func (r *SettingsRepository) ConsumeLatestOTP(ctx context.Context, phoneKey stri
 	_, err := r.db.ExecContext(
 		ctx,
 		`UPDATE otp_verifications SET consumed = 1, consumed_at = UTC_TIMESTAMP(3) WHERE phone = ? AND verified = 1 AND consumed = 0`,
+		phoneKey,
+	)
+	return err
+}
+
+func (r *SettingsRepository) DeleteLatestUnverifiedOTP(ctx context.Context, phoneKey string) error {
+	_, err := r.db.ExecContext(
+		ctx,
+		`DELETE FROM otp_verifications WHERE phone = ? AND verified = 0 AND consumed = 0 ORDER BY created_at DESC, id DESC LIMIT 1`,
 		phoneKey,
 	)
 	return err

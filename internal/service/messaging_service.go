@@ -30,6 +30,7 @@ type MessagingService struct {
 	cfg          config.Config
 	settingsRepo *repository.SettingsRepository
 	httpClient   *http.Client
+	smsEndpoint  string
 }
 
 // NewMessagingService creates a MessagingService.
@@ -38,6 +39,7 @@ func NewMessagingService(cfg config.Config, settingsRepo *repository.SettingsRep
 		cfg:          cfg,
 		settingsRepo: settingsRepo,
 		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		smsEndpoint:  "https://api.textit.biz/",
 	}
 }
 
@@ -182,23 +184,36 @@ func (m *MessagingService) SendSMS(ctx context.Context, to, text string) error {
 		return nil
 	}
 
+	endpoint := m.smsEndpoint
+	if endpoint == "" {
+		endpoint = "https://api.textit.biz/"
+	}
 	b, _ := json.Marshal(map[string]string{"to": dest, "text": text})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.textit.biz/", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Basic "+m.cfg.TextAPIKey)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("X-API-VERSION", "v1")
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	bodyStr := strings.TrimSpace(string(body))
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("textit status %d: %s", resp.StatusCode, string(body))
+		slog.Warn("SMS gateway HTTP error", "to", dest, "status", resp.StatusCode, "response", bodyStr)
+		return fmt.Errorf("textit status %d: %s", resp.StatusCode, bodyStr)
 	}
+	if strings.HasPrefix(strings.ToLower(bodyStr), "err") {
+		slog.Warn("SMS gateway rejected message", "to", dest, "response", bodyStr)
+		return fmt.Errorf("textit error: %s", bodyStr)
+	}
+	slog.Info("SMS dispatched via TextIt", "to", dest, "response", bodyStr)
 	return nil
 }
 
@@ -217,9 +232,6 @@ func (m *MessagingService) IssueOTP(ctx context.Context, phoneKey, email, purpos
 		if since < 60 {
 			return "", apperror.BadRequest(fmt.Sprintf("Please wait %d seconds before requesting another code.", 60-since))
 		}
-		if !last.Verified && last.ExpiresTS > now.Unix() {
-			return "", apperror.BadRequest("An active verification code already exists.")
-		}
 	}
 
 	code := GenerateNumericOTP()
@@ -228,6 +240,14 @@ func (m *MessagingService) IssueOTP(ctx context.Context, phoneKey, email, purpos
 		return "", apperror.Internal("Failed to store OTP", err)
 	}
 	return code, nil
+}
+
+// RollbackLatestUnverifiedOTP cleans up an unverified OTP row when SMS delivery fails so the user can retry cleanly.
+func (m *MessagingService) RollbackLatestUnverifiedOTP(ctx context.Context, phoneKey string) {
+	if m.settingsRepo == nil || strings.TrimSpace(phoneKey) == "" {
+		return
+	}
+	_ = m.settingsRepo.DeleteLatestUnverifiedOTP(ctx, phoneKey)
 }
 
 // VerifyStoredOTP validates a submitted OTP code against the latest unverified record and marks it verified.
