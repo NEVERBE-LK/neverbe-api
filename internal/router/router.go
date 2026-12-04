@@ -17,7 +17,7 @@ import (
 )
 
 // New builds the Gin engine with layered repositories -> services -> handlers and organized /api/v1 route groups.
-func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client, startedAt time.Time) *gin.Engine {
+func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	if cfg.IsProduction() {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -83,7 +83,7 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client, startedAt time.Tim
 	webCheckoutSvc := service.NewWebCheckoutService(cfg, orderRepo, catalogRepo, settingsRepo, notifRepo, mktSvc, msgSvc, fraudSvc)
 
 	// Handlers
-	health := handler.NewHealthHandler(cfg.Env, db, r2, startedAt)
+	health := handler.NewHealthHandler(db)
 	authHandler := handler.NewAuthHandler(authSvc)
 	notifHandler := handler.NewNotificationHandler(notifSvc)
 	erpMasterHandler := handler.NewERPMasterHandler(catalogSvc)
@@ -103,6 +103,7 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client, startedAt time.Tim
 
 	requireAuth := middleware.RequireAuth(cfg.JWTSecret, db)
 
+	r.GET("/livez", health.Live)
 	r.GET("/health", health.Check)
 
 	v1 := r.Group("/api/v1")

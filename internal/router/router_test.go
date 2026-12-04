@@ -1,11 +1,11 @@
 package router_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"server/internal/config"
@@ -14,30 +14,48 @@ import (
 
 func TestHealthEndpoint(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	eng := router.New(config.Config{Env: "testing", JWTSecret: "health-secret"}, nil, nil, time.Now())
+	cfg := config.Config{Env: "testing", JWTSecret: "health-secret"}
 
-	for _, ep := range []string{"/health", "/api/v1/health"} {
-		req := httptest.NewRequest(http.MethodGet, ep, nil)
-		rec := httptest.NewRecorder()
-		eng.ServeHTTP(rec, req)
+	db, err := sql.Open("mysql", "unused@tcp(127.0.0.1:3306)/unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s expected status 200, got %d", ep, rec.Code)
-		}
-		var body struct {
-			Success  bool              `json:"success"`
-			Status   string            `json:"status"`
-			Services map[string]string `json:"services"`
-		}
-		if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
-			t.Fatalf("%s decode response: %v", ep, err)
-		}
-		if !body.Success || body.Status != "ok" {
-			t.Fatalf("%s unexpected health payload: %+v", ep, body)
-		}
-		if body.Services["mysql"] != "not_configured" || body.Services["r2"] != "not_configured" {
-			t.Fatalf("%s unexpected services map: %+v", ep, body.Services)
-		}
+	withoutDB := router.New(cfg, nil, nil)
+	withUnavailableDB := router.New(cfg, db, nil)
+	for _, tc := range []struct {
+		name       string
+		engine     *gin.Engine
+		path       string
+		statusCode int
+		status     string
+	}{
+		{"liveness with unavailable database", withUnavailableDB, "/livez", http.StatusOK, "ok"},
+		{"health without configured database", withoutDB, "/health", http.StatusOK, "ok"},
+		{"versioned health without configured database", withoutDB, "/api/v1/health", http.StatusOK, "ok"},
+		{"health with unavailable database", withUnavailableDB, "/health", http.StatusServiceUnavailable, "degraded"},
+		{"versioned health with unavailable database", withUnavailableDB, "/api/v1/health", http.StatusServiceUnavailable, "degraded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tc.engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if rec.Code != tc.statusCode {
+				t.Fatalf("expected status %d, got %d (%s)", tc.statusCode, rec.Code, rec.Body)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("expected Cache-Control no-store, got %q", got)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if len(body) != 2 || body["status"] != tc.status || body["success"] != (tc.statusCode == http.StatusOK) {
+				t.Fatalf("unexpected health payload: %+v", body)
+			}
+		})
 	}
 }
 
@@ -47,18 +65,11 @@ func TestHealthEndpointWithLiveDB(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 on live /health, got %d (%s)", w.Code, w.Body.String())
 	}
-	var body struct {
-		Services map[string]string `json:"services"`
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &body)
-	if body.Services["mysql"] != "ok" {
-		t.Fatalf("expected mysql=ok with live DB, got %+v", body.Services)
-	}
 }
 
 func TestNotFoundReturnsEnvelope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	eng := router.New(config.Config{Env: "testing", JWTSecret: "test"}, nil, nil, time.Now())
+	eng := router.New(config.Config{Env: "testing", JWTSecret: "test"}, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/does-not-exist", nil)
 	rec := httptest.NewRecorder()
@@ -82,7 +93,7 @@ func TestProductionCORSAllowedOrigins(t *testing.T) {
 		Env:            "production",
 		JWTSecret:      "cors-test-secret",
 		AllowedOrigins: config.ProductionAllowedOrigins(),
-	}, nil, nil, time.Now())
+	}, nil, nil)
 
 	for _, origin := range []string{
 		"https://neverbe.lk",
@@ -130,7 +141,7 @@ func TestProductionCORSAllowedOrigins(t *testing.T) {
 
 func TestGinRouteRegistryIntegrity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	eng := router.New(config.Config{Env: "testing", JWTSecret: "audit-secret"}, nil, nil, time.Now())
+	eng := router.New(config.Config{Env: "testing", JWTSecret: "audit-secret"}, nil, nil)
 
 	routes := eng.Routes()
 	if len(routes) < 250 {

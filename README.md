@@ -21,9 +21,13 @@ make dev
 make run-testing
 ```
 
-Verify health:
+Check API liveness and readiness. `/livez` checks that the process responds.
+`/health` and `/api/v1/health` also check MySQL when configured and return HTTP
+503 if it is unavailable.
+
 ```bash
-curl http://localhost:8080/health
+curl -fsS http://localhost:8080/livez
+curl -fsS http://localhost:8080/health
 ```
 
 ## Testing & Database Commands

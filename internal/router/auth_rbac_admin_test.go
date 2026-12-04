@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"server/internal/auth"
@@ -15,7 +14,7 @@ import (
 
 func TestProtectedEndpointsRequireJWT(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	eng := router.New(config.Config{Env: "testing", JWTSecret: "auth-guard-secret"}, nil, nil, time.Now())
+	eng := router.New(config.Config{Env: "testing", JWTSecret: "auth-guard-secret"}, nil, nil)
 
 	paths := []struct {
 		method string

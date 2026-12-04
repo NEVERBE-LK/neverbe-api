@@ -77,7 +77,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	return &testEnv{
 		t:          t,
-		Engine:     router.New(cfg, db, nil, time.Now().UTC()),
+		Engine:     router.New(cfg, db, nil),
 		DB:         db,
 		AdminToken: tok,
 		JWTSecret:  secret,

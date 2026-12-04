@@ -76,10 +76,9 @@ func main() {
 		slog.Warn("R2 credentials not set; image upload client disabled")
 	}
 
-	startedAt := time.Now()
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
-		Handler:           router.New(cfg, db, r2, startedAt),
+		Handler:           router.New(cfg, db, r2),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
