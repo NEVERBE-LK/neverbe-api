@@ -64,24 +64,6 @@ type SMSTemplate struct {
 	UpdatedAt string   `json:"updatedAt"`
 }
 
-// Review represents a product or store customer review (`reviews` table).
-type Review struct {
-	ID         string      `json:"id"`
-	ReviewID   string      `json:"reviewId"`
-	ItemID     string      `json:"itemId,omitempty"`
-	UserID     string      `json:"userId,omitempty"`
-	UserName   string      `json:"userName"`
-	Rating     int         `json:"rating"`
-	Review     string      `json:"review,omitempty"`
-	Images     []ImageInfo `json:"images,omitempty"`
-	Source     string      `json:"source"`
-	ExternalID string      `json:"externalId,omitempty"`
-	Status     string      `json:"status"`
-	IsDeleted  bool        `json:"isDeleted"`
-	CreatedAt  string      `json:"createdAt"`
-	UpdatedAt  string      `json:"updatedAt"`
-}
-
 // OTPRecord represents an OTP verification entry (`otp_verifications` table).
 type OTPRecord struct {
 	ID         uint64

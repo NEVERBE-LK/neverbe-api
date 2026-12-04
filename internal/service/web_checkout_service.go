@@ -618,7 +618,7 @@ func (s *WebCheckoutService) SendOrderConfirmation(orderRef string) {
 	}
 }
 
-// ==================== Customer Addresses / Autofill / Reviews ====================
+// ==================== Customer Addresses / Autofill ====================
 
 func (s *WebCheckoutService) ListCustomerAddresses(ctx context.Context, userRef string) ([]map[string]any, error) {
 	orders, err := s.GetUserOrders(ctx, userRef)
@@ -647,20 +647,6 @@ func (s *WebCheckoutService) ListCustomerAddresses(ctx context.Context, userRef 
 		}
 	}
 	return out, nil
-}
-
-func (s *WebCheckoutService) ListCustomerReviews(ctx context.Context, userRef string) ([]domain.Review, error) {
-	if err := s.requireRepos(); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(userRef) == "" {
-		return []domain.Review{}, nil
-	}
-	list, err := s.settingsRepo.ListUserReviews(ctx, userRef)
-	if err != nil {
-		return nil, apperror.Internal("Failed to fetch customer reviews", err)
-	}
-	return list, nil
 }
 
 // ==================== ERP Communications & Manual Notifications ====================

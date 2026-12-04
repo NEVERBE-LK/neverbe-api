@@ -565,15 +565,10 @@ func registerWebRoutes(
 		webGroup.GET("/customers/addresses", checkout.CustomerAddressesGet)
 		webGroup.POST("/customers/addresses", checkout.CustomerAddressesPost)
 		webGroup.GET("/customers/autofill", checkout.CustomerAutofill)
-		webGroup.GET("/customers/reviews", checkout.CustomerReviews)
 
 		webGroup.GET("/sliders", webSettings.ListSliders)
 		webGroup.GET("/config/navigation", webSettings.GetNavigation)
 		webGroup.GET("/settings", webSettings.GetSettings)
 		webGroup.POST("/shipping/calculate", webSettings.CalculateShipping)
-		webGroup.GET("/reviews", webSettings.ListReviews)
-		webGroup.POST("/reviews", webSettings.CreateReview)
-		webGroup.PATCH("/reviews/:id", webSettings.UpdateReview)
-		webGroup.DELETE("/reviews/:id", webSettings.DeleteReview)
 	}
 }

@@ -337,7 +337,7 @@ func (h *WebCheckoutHandler) KokoNotify(c *gin.Context) {
 	response.JSON(c, http.StatusOK, gin.H{"message": "Notification processed"})
 }
 
-// ==================== Customer Addresses, Autofill & Reviews ====================
+// ==================== Customer Addresses & Autofill ====================
 
 func (h *WebCheckoutHandler) CustomerAddressesGet(c *gin.Context) {
 	userRef := h.optionalUserRef(c)
@@ -392,14 +392,4 @@ func (h *WebCheckoutHandler) CustomerAutofill(c *gin.Context) {
 		}
 	}
 	response.JSON(c, http.StatusOK, gin.H{"shipping": shipping, "billing": billing})
-}
-
-func (h *WebCheckoutHandler) CustomerReviews(c *gin.Context) {
-	userRef := h.optionalUserRef(c)
-	list, err := h.svc.ListCustomerReviews(c.Request.Context(), userRef)
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	response.JSON(c, http.StatusOK, list)
 }

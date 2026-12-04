@@ -15,14 +15,13 @@ import (
 	"time"
 
 	"server/internal/apperror"
-	"server/internal/auth"
 	"server/internal/domain"
 	"server/internal/httputil"
 	"server/internal/repository"
 	"server/internal/storage"
 )
 
-// SettingsService manages ERP settings, tax config, sliders/banners, navigation, shipping rules, templates, and reviews.
+// SettingsService manages ERP settings, tax config, sliders/banners, navigation, shipping rules, and templates.
 type SettingsService struct {
 	repo        *repository.SettingsRepository
 	catalogRepo *repository.CatalogRepository
@@ -467,104 +466,6 @@ func (s *SettingsService) UpdateSMSTemplate(ctx context.Context, ref string, pat
 	}
 	if err := s.repo.UpsertSMSTemplate(ctx, updated); err != nil {
 		return apperror.Internal("Failed to update SMS template", err)
-	}
-	return nil
-}
-
-// ==================== Reviews ====================
-
-func (s *SettingsService) ListWebReviews(ctx context.Context, limit int, itemRef, source string) ([]domain.Review, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	list, err := s.repo.ListWebReviews(ctx, limit, itemRef, source)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load reviews", err)
-	}
-	return list, nil
-}
-
-func (s *SettingsService) CreateWebReview(ctx context.Context, input domain.Review, files []*httputil.UploadedFile) (*domain.Review, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(input.UserName) == "" {
-		input.UserName = "Customer"
-	}
-	if input.Rating < 1 || input.Rating > 5 {
-		return nil, apperror.BadRequest("Rating must be between 1 and 5")
-	}
-	if strings.TrimSpace(input.Review) == "" {
-		return nil, apperror.BadRequest("Review text is required")
-	}
-
-	ownerTag := input.UserID
-	if ownerTag == "" {
-		ownerTag = "guest"
-	}
-
-	var imgs []domain.ImageInfo
-	for idx, f := range files {
-		if s.r2 == nil {
-			return nil, apperror.ServiceUnavailable("Storage client is not configured")
-		}
-		key := fmt.Sprintf("reviews/%s/%s_img%s", ownerTag, auth.NewRef("", 8, true), safeFileExt(f.Filename))
-		ct := f.ContentType
-		if ct == "" {
-			ct = http.DetectContentType(f.Data)
-		}
-		u, err := s.r2.Upload(ctx, key, bytes.NewReader(f.Data), ct)
-		if err != nil {
-			return nil, apperror.Internal("Failed to upload review image", err)
-		}
-		imgs = append(imgs, domain.ImageInfo{Order: idx, URL: u, File: key})
-	}
-
-	rv, err := s.repo.CreateReview(ctx, domain.Review{
-		ItemID:   strings.TrimSpace(input.ItemID),
-		UserID:   strings.TrimSpace(input.UserID),
-		UserName: strings.TrimSpace(input.UserName),
-		Rating:   input.Rating,
-		Review:   strings.TrimSpace(input.Review),
-		Images:   imgs,
-		Source:   "WEB",
-		Status:   "PENDING",
-	})
-	if err != nil {
-		return nil, apperror.Internal("Failed to save review", err)
-	}
-	return rv, nil
-}
-
-func (s *SettingsService) UpdateReview(ctx context.Context, ref string, rating *int, text *string) error {
-	if err := s.requireRepo(); err != nil {
-		return err
-	}
-	if _, err := s.repo.FindReviewByRef(ctx, ref); errors.Is(err, sql.ErrNoRows) {
-		return apperror.NotFound("Review not found")
-	} else if err != nil {
-		return apperror.Internal("Failed to load review", err)
-	}
-	if err := s.repo.UpdateReview(ctx, ref, rating, text, ""); err != nil {
-		return apperror.Internal("Failed to update review", err)
-	}
-	return nil
-}
-
-func (s *SettingsService) DeleteReview(ctx context.Context, ref string) error {
-	if err := s.requireRepo(); err != nil {
-		return err
-	}
-	if _, err := s.repo.FindReviewByRef(ctx, ref); errors.Is(err, sql.ErrNoRows) {
-		return apperror.NotFound("Review not found")
-	} else if err != nil {
-		return apperror.Internal("Failed to load review", err)
-	}
-	if err := s.repo.SoftDeleteReview(ctx, ref); err != nil {
-		return apperror.Internal("Failed to delete review", err)
 	}
 	return nil
 }

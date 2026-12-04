@@ -27,7 +27,7 @@ func testMD5Upper(in string) string {
 	return strings.ToUpper(hex.EncodeToString(s[:]))
 }
 
-func TestWebCatalogNavigationAndReviews(t *testing.T) {
+func TestWebCatalogAndNavigation(t *testing.T) {
 	env := newTestEnv(t)
 	env.seedStockAndProduct(5, 2500, 4500)
 
@@ -61,7 +61,6 @@ func TestWebCatalogNavigationAndReviews(t *testing.T) {
 		"/api/v1/web/categories/dropdown",
 		"/api/v1/web/sizes/dropdown",
 		"/api/v1/web/sliders",
-		"/api/v1/web/reviews?limit=5",
 		"/api/v1/web/config/navigation",
 		"/api/v1/web/settings",
 		"/api/v1/web/payment-methods",
