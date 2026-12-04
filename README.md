@@ -80,7 +80,7 @@ ssh neverbe "ln -sfn /opt/neverbe/releases/<release-sha> /opt/neverbe/slots/blue
   1. Acquires `flock` lock and dumps `neverbe` (`--single-transaction --quick --routines --triggers --events`) into an ephemeral `/tmp/neverbe-db-backup.*` directory (always wiped on exit/error — zero persistent backup storage on the VPS).
   2. Verifies raw SQL header/trailer (`-- Dump completed`), compresses with `zstd -T0 -9`, verifies `zstd -t`, and computes `.sha256` (optional AES-256 encryption if `BACKUP_ENCRYPTION_PASSPHRASE` is set in `/etc/neverbe/backup.env`).
   3. Uploads directly to Cloudflare R2 `backups:neverbe/daily/` via `rclone` with bounded retries/timeouts, verifies exact remote byte size BEFORE uploading `.sha256` or deleting anything old, and promotes server-side copies to `weekly/` (Sundays) and `monthly/` (1st of month).
-  4. **Auto-cleanup (only after verified upload):** keeps the newest **`7` daily**, **`4` weekly**, and **`6` monthly** archives (+ matching `.sha256`) on R2 and deletes all older ones.
+  4. **Auto-cleanup & email notifications:** keeps the newest **`7` daily**, **`4` weekly**, and **`6` monthly** archives (+ matching `.sha256`) on R2, and sends Mailtrap status emails on both success (`[OK]`) and failure (`[ALERT]`) when `BACKUP_ALERT_EMAIL` is set in `/etc/neverbe/backup.env`.
 
 ```bash
 # Run a backup manually

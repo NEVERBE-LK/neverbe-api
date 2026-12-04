@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily NEVERBE MariaDB Backup Schedule (02:15 Asia/Colombo)
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 Asia/Colombo
+RandomizedDelaySec=5m
+Persistent=true
+Unit=neverbe-db-backup.service
+
+[Install]
+WantedBy=timers.target
