@@ -462,47 +462,12 @@ func registerERPRoutes(
 			aiGroup.POST("/suggest-attributes", analytics.SuggestAttributes)
 		}
 
-		// ERP Reports
+		// ERP Reports (Essential Reports: Profit & Loss, Daily Sales Summary)
 		reportsGroup := erpGroup.Group("/reports")
 		reportsGroup.Use(middleware.RequirePermission(db, "view_reports"))
 		{
-			reportsGroup.GET("/expenses", analytics.GetExpenseReport)
-			reportsGroup.GET("/tax", analytics.GetTaxReport)
-			reportsGroup.GET("/customers", analytics.GetCustomerAnalytics)
 			reportsGroup.GET("/pnl", analytics.GetProfitLossStatement)
-			reportsGroup.GET("/sales-overview", analytics.GetSalesOverviewAlias)
-
-			cashGroup := reportsGroup.Group("/cash")
-			{
-				cashGroup.GET("/cashflow", analytics.GetCashFlowReport)
-			}
-
-			revGroup := reportsGroup.Group("/revenues")
-			{
-				revGroup.GET("/daily-revenue", analytics.GetDailyRevenue)
-				revGroup.GET("/monthly-revenue", analytics.GetMonthlyRevenue)
-				revGroup.GET("/yearly-revenue", analytics.GetYearlyRevenue)
-			}
-
-			stocksGroup := reportsGroup.Group("/stocks")
-			{
-				stocksGroup.GET("/live-stock", analytics.GetLiveStockReport)
-				stocksGroup.GET("/low-stock", analytics.GetLowStockReport)
-				stocksGroup.GET("/valuation", analytics.GetStockValuationReport)
-			}
-
-			salesGroup := reportsGroup.Group("/sales")
-			{
-				salesGroup.GET("/daily-summary", analytics.GetDailySalesSummary)
-				salesGroup.GET("/monthly-summary", analytics.GetMonthlySalesSummary)
-				salesGroup.GET("/yearly-summary", analytics.GetYearlySalesSummary)
-				salesGroup.GET("/top-products", analytics.GetTopSellingProducts)
-				salesGroup.GET("/by-brand", analytics.GetSalesByBrand)
-				salesGroup.GET("/by-category", analytics.GetSalesByCategory)
-				salesGroup.GET("/by-payment-method", analytics.GetSalesByPaymentMethod)
-				salesGroup.GET("/sales-vs-discount", analytics.GetSalesVsDiscount)
-				salesGroup.GET("/refunds-returns", analytics.GetRefundsAndReturns)
-			}
+			reportsGroup.GET("/sales/daily-summary", analytics.GetDailySalesSummary)
 		}
 	}
 }

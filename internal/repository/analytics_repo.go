@@ -3,8 +3,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"strings"
 	"time"
 
@@ -157,17 +155,6 @@ func (r *AnalyticsRepository) GetOrdersWithItemsInRange(
 	return r.queryOrdersWithWhere(ctx, where, "ORDER BY o.created_at ASC", 0, args, decryptCustomer)
 }
 
-// GetRefundOrdersInRange returns orders that are refunded, returned, or cancelled with restock in [startUTC, endUTC].
-func (r *AnalyticsRepository) GetRefundOrdersInRange(ctx context.Context, startUTC, endUTC time.Time) ([]OrderAnalyticsRow, error) {
-	where := `WHERE o.created_at >= ? AND o.created_at <= ?
-		AND (
-			UPPER(o.payment_status) IN ('REFUNDED', 'RETURNED', 'PARTIALLY REFUNDED')
-			OR UPPER(o.status) IN ('REFUNDED', 'RETURNED')
-			OR (UPPER(o.status) = 'CANCELLED' AND o.restocked = 1)
-		)`
-	return r.queryOrdersWithWhere(ctx, where, "ORDER BY o.created_at DESC", 0, []any{startUTC, endUTC}, false)
-}
-
 // GetRecentOrders fetches the latest N orders with decrypted customer names and items.
 func (r *AnalyticsRepository) GetRecentOrders(ctx context.Context, limit int) ([]OrderAnalyticsRow, error) {
 	if limit <= 0 {
@@ -288,68 +275,6 @@ func (r *AnalyticsRepository) queryOrdersWithWhere(
 	return orders, nil
 }
 
-// GetPriorCustomerKeys builds a set of normalized customer phone/email identifiers seen strictly before startUTC.
-func (r *AnalyticsRepository) GetPriorCustomerKeys(ctx context.Context, startUTC time.Time) (map[string]bool, error) {
-	rows, err := r.db.QueryContext(
-		ctx,
-		`SELECT o.ref, COALESCE(o.customer_phone,''), COALESCE(o.customer_email,''), COALESCE(o.customer_name,'')
-		 FROM orders o
-		 WHERE o.created_at < ?
-		   AND UPPER(o.status) NOT IN ('CANCELLED', 'CANCELED')`,
-		startUTC,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	seen := make(map[string]bool)
-	for rows.Next() {
-		var ref, phone, email, name string
-		if err := rows.Scan(&ref, &phone, &email, &name); err != nil {
-			return nil, err
-		}
-		p := NormalizeCustomerIdentity(
-			auth.DecryptOrderText(phone, r.encryptionKey, ref),
-			auth.DecryptOrderText(email, r.encryptionKey, ref),
-			auth.DecryptOrderText(name, r.encryptionKey, ref),
-		)
-		if p != "" {
-			seen[p] = true
-		}
-	}
-	return seen, rows.Err()
-}
-
-// NormalizeCustomerIdentity builds a canonical lookup key from decrypted phone, email, or name.
-func NormalizeCustomerIdentity(phone, email, name string) string {
-	cleanPhone := strings.TrimSpace(phone)
-	if cleanPhone != "" {
-		digits := make([]rune, 0, len(cleanPhone))
-		for _, ch := range cleanPhone {
-			if ch >= '0' && ch <= '9' {
-				digits = append(digits, ch)
-			}
-		}
-		if len(digits) >= 7 {
-			s := string(digits)
-			if len(s) > 9 {
-				s = s[len(s)-9:]
-			}
-			return "phone:" + s
-		}
-	}
-	cleanEmail := strings.ToLower(strings.TrimSpace(email))
-	if cleanEmail != "" {
-		return "email:" + cleanEmail
-	}
-	cleanName := strings.ToLower(strings.TrimSpace(name))
-	if cleanName != "" && cleanName != "guest" && cleanName != "walk-in" && cleanName != "walk-in customer" {
-		return "name:" + cleanName
-	}
-	return ""
-}
-
 // GetExpensesInRange returns non-deleted expenses/income rows within [startUTC, endUTC].
 func (r *AnalyticsRepository) GetExpensesInRange(
 	ctx context.Context,
@@ -430,94 +355,4 @@ func (r *AnalyticsRepository) GetLowStockAlerts(ctx context.Context, threshold, 
 		list = append(list, item)
 	}
 	return list, rows.Err()
-}
-
-// GetStockReportItems queries stock_inventory across active products and locations.
-func (r *AnalyticsRepository) GetStockReportItems(
-	ctx context.Context,
-	stockRef string,
-	lowThreshold int,
-	onlyLow bool,
-) ([]domain.StockReportItem, domain.StockReportSummary, error) {
-	where := "WHERE p.is_deleted = 0 AND s.is_deleted = 0"
-	var args []any
-
-	if sr := strings.TrimSpace(stockRef); sr != "" && !strings.EqualFold(sr, "all") {
-		where += " AND s.ref = ?"
-		args = append(args, sr)
-	}
-	if onlyLow {
-		where += " AND si.quantity <= ?"
-		args = append(args, lowThreshold)
-	}
-
-	rows, err := r.db.QueryContext(
-		ctx,
-		`SELECT si.ref, p.ref, p.name, si.variant_ref, COALESCE(pv.variant_name, si.variant_ref),
-		        si.size, s.ref, s.name, si.quantity, p.buying_price
-		 FROM stock_inventory si
-		 JOIN products p ON p.id = si.product_id
-		 JOIN stocks s ON s.id = si.stock_id
-		 LEFT JOIN product_variants pv ON pv.product_id = si.product_id AND pv.ref = si.variant_ref
-		 `+where+`
-		 ORDER BY p.name ASC, si.variant_ref ASC, si.size ASC`,
-		args...,
-	)
-	if err != nil {
-		return nil, domain.StockReportSummary{}, err
-	}
-	defer rows.Close()
-
-	items := make([]domain.StockReportItem, 0)
-	uniqueProducts := make(map[string]struct{})
-	var totalQty int
-	var totalVal float64
-
-	for rows.Next() {
-		var it domain.StockReportItem
-		if err := rows.Scan(
-			&it.ID, &it.ProductID, &it.ProductName, &it.VariantID, &it.VariantName,
-			&it.Size, &it.StockID, &it.StockName, &it.Quantity, &it.BuyingPrice,
-		); err != nil {
-			return nil, domain.StockReportSummary{}, err
-		}
-		if onlyLow {
-			it.Threshold = lowThreshold
-		}
-		it.Valuation = it.BuyingPrice * float64(it.Quantity)
-		uniqueProducts[it.ProductID] = struct{}{}
-		totalQty += it.Quantity
-		totalVal += it.Valuation
-		items = append(items, it)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, domain.StockReportSummary{}, err
-	}
-
-	summary := domain.StockReportSummary{
-		TotalProducts:  len(uniqueProducts),
-		TotalQuantity:  totalQty,
-		TotalValuation: totalVal,
-	}
-	return items, summary, nil
-}
-
-// GetTaxSettings reads the tax payload from app_settings or returns disabled defaults.
-func (r *AnalyticsRepository) GetTaxSettings(ctx context.Context) (domain.TaxSettings, error) {
-	var raw []byte
-	err := r.db.QueryRowContext(ctx, `SELECT payload FROM app_settings WHERE ref = 'tax' LIMIT 1`).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.TaxSettings{TaxName: "VAT", TaxRate: 0}, nil
-	}
-	if err != nil {
-		return domain.TaxSettings{}, err
-	}
-	var ts domain.TaxSettings
-	if err := json.Unmarshal(raw, &ts); err != nil {
-		return domain.TaxSettings{}, err
-	}
-	if ts.TaxName == "" {
-		ts.TaxName = "VAT"
-	}
-	return ts, nil
 }

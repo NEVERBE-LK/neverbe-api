@@ -144,8 +144,8 @@ func TestGinRouteRegistryIntegrity(t *testing.T) {
 	eng := router.New(config.Config{Env: "testing", JWTSecret: "audit-secret"}, nil, nil)
 
 	routes := eng.Routes()
-	if len(routes) < 250 {
-		t.Fatalf("expected at least 250 registered Gin routes, got %d", len(routes))
+	if len(routes) < 230 {
+		t.Fatalf("expected at least 230 registered Gin routes, got %d", len(routes))
 	}
 
 	ginSet := make(map[string]bool, len(routes))
@@ -159,6 +159,7 @@ func TestGinRouteRegistryIntegrity(t *testing.T) {
 		"GET /api/v1/auth/me",
 		"GET /api/v1/erp/dashboard/summary",
 		"GET /api/v1/erp/reports/pnl",
+		"GET /api/v1/erp/reports/sales/daily-summary",
 		"POST /api/v1/erp/ai/generate-description",
 		"GET /api/v1/erp/orders",
 		"GET /api/v1/erp/finance/dashboard",

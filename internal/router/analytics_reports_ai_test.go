@@ -55,7 +55,6 @@ func TestDashboardReportsAndAI(t *testing.T) {
 	sl := time.FixedZone("Asia/Colombo", 5*3600+30*60)
 	now := time.Now().In(sl)
 	today := now.Format("2006-01-02")
-	month := now.Format("2006-01")
 	year := now.Format("2006")
 
 	// 1. Dashboard summary & widget endpoints
@@ -88,47 +87,44 @@ func TestDashboardReportsAndAI(t *testing.T) {
 	}
 
 	// 2. Reports missing date params -> 400
-	if badTax := env.authedGet("/api/v1/erp/reports/tax"); badTax.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 when missing from/to on reports/tax, got %d", badTax.Code)
+	if badPNL := env.authedGet("/api/v1/erp/reports/pnl"); badPNL.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when missing from/to on reports/pnl, got %d", badPNL.Code)
 	}
 
-	// 3. All 21 ERP Report endpoints
+	// 3. Essential ERP Report endpoints (P&L Statement + Daily Sales Summary)
 	for _, rp := range []string{
-		"/api/v1/erp/reports/expenses?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/tax?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/customers?from=" + today + "&to=" + today,
 		"/api/v1/erp/reports/pnl?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/cash/cashflow?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/revenues/daily-revenue?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/revenues/monthly-revenue?from=" + month + "-01&to=" + today,
-		"/api/v1/erp/reports/revenues/yearly-revenue?from=" + year + "-01-01&to=" + year + "-12-31",
-		"/api/v1/erp/reports/stocks/live-stock?stockId=" + stockRef,
-		"/api/v1/erp/reports/stocks/low-stock?threshold=5&stockId=" + stockRef,
-		"/api/v1/erp/reports/stocks/valuation?stockId=" + stockRef,
 		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=Paid",
-		"/api/v1/erp/reports/sales/monthly-summary?from=" + month + "-01&to=" + today + "&status=Paid",
-		"/api/v1/erp/reports/sales/yearly-summary?from=" + year + "-01-01&to=" + year + "-12-31&status=Paid",
-		"/api/v1/erp/reports/sales/top-products?from=" + today + "&to=" + today + "&status=Paid",
-		"/api/v1/erp/reports/sales/by-brand?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/sales/by-category?from=" + today + "&to=" + today + "&status=Paid",
-		"/api/v1/erp/reports/sales/by-payment-method?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/sales/sales-vs-discount?from=" + today + "&to=" + today + "&groupBy=day",
-		"/api/v1/erp/reports/sales/refunds-returns?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/sales-overview",
+		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=Pending",
+		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=Refunded",
+		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=all",
 	} {
 		if rw := env.authedGet(rp); rw.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d (%s)", rp, rw.Code, rw.Body.String())
 		}
 	}
 
-	// Verify decrypted customer & stock valuation accuracy
-	custW := env.authedGet("/api/v1/erp/reports/customers?from=" + today + "&to=" + today)
-	if !strings.Contains(custW.Body.String(), "Kamal Silva") {
-		t.Fatalf("expected decrypted customer name in customers report, got: %s", custW.Body.String())
+	// Ensure removed reports return 404
+	for _, removed := range []string{
+		"/api/v1/erp/reports/tax?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/expenses?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/customers?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/cash/cashflow?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/sales-overview",
+	} {
+		if rw := env.authedGet(removed); rw.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for removed report %s, got %d", removed, rw.Code)
+		}
 	}
-	valW := env.authedGet("/api/v1/erp/reports/stocks/valuation?stockId=" + stockRef)
-	if !strings.Contains(valW.Body.String(), prodRef) || !strings.Contains(valW.Body.String(), "9000") {
-		t.Fatalf("expected seeded stock valuation 9000 for %s, got: %s", prodRef, valW.Body.String())
+
+	// Verify P&L and Daily Sales Summary response contents
+	pnlW := env.authedGet("/api/v1/erp/reports/pnl?from=" + today + "&to=" + today)
+	if !strings.Contains(pnlW.Body.String(), "Utilities") || !strings.Contains(pnlW.Body.String(), "1200") {
+		t.Fatalf("expected seeded Utilities expense (1200) in pnl report, got: %s", pnlW.Body.String())
+	}
+	dailyW := env.authedGet("/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=Paid")
+	if !strings.Contains(dailyW.Body.String(), `"totalOrders":1`) {
+		t.Fatalf("expected seeded order in daily summary report, got: %s", dailyW.Body.String())
 	}
 
 	// 4. AI validation (missing name -> 400)

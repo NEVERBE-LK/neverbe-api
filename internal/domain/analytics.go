@@ -97,183 +97,6 @@ type ReportPeriod struct {
 	To   string `json:"to"`
 }
 
-// ==================== Expense Report ====================
-
-type ExpenseReportRow struct {
-	ID          string  `json:"id"`
-	Date        string  `json:"date"`
-	Category    string  `json:"category"`
-	Description string  `json:"description"`
-	Amount      float64 `json:"amount"`
-	Status      string  `json:"status"`
-}
-
-type ExpenseCategoryBreakdown struct {
-	Category   string  `json:"category"`
-	Amount     float64 `json:"amount"`
-	Percentage float64 `json:"percentage"`
-}
-
-type ExpenseReportSummary struct {
-	Total      float64                    `json:"total"`
-	ByCategory []ExpenseCategoryBreakdown `json:"byCategory"`
-	Count      int                        `json:"count"`
-}
-
-type ExpenseReport struct {
-	Period   ReportPeriod         `json:"period"`
-	Expenses []ExpenseReportRow   `json:"expenses"`
-	Summary  ExpenseReportSummary `json:"summary"`
-}
-
-// ==================== Tax Report ====================
-
-type TaxTransactionRow struct {
-	Date          string  `json:"date"`
-	OrderID       string  `json:"orderId"`
-	OrderTotal    float64 `json:"orderTotal"`
-	TaxableAmount float64 `json:"taxableAmount"`
-	TaxCollected  float64 `json:"taxCollected"`
-}
-
-type TaxReportSummary struct {
-	TotalOrders        int     `json:"totalOrders"`
-	TotalSales         float64 `json:"totalSales"`
-	TotalTaxableAmount float64 `json:"totalTaxableAmount"`
-	TotalTaxCollected  float64 `json:"totalTaxCollected"`
-	EffectiveTaxRate   float64 `json:"effectiveTaxRate"`
-}
-
-type TaxSettingsBrief struct {
-	TaxEnabled bool    `json:"taxEnabled"`
-	TaxName    string  `json:"taxName"`
-	TaxRate    float64 `json:"taxRate"`
-}
-
-type TaxReport struct {
-	Period       ReportPeriod        `json:"period"`
-	Transactions []TaxTransactionRow `json:"transactions"`
-	Summary      TaxReportSummary    `json:"summary"`
-	TaxSettings  TaxSettingsBrief    `json:"taxSettings"`
-}
-
-// ==================== Customer Analytics ====================
-
-type CustomerAnalyticsOverview struct {
-	TotalCustomers     int     `json:"totalCustomers"`
-	NewCustomers       int     `json:"newCustomers"`
-	ReturningCustomers int     `json:"returningCustomers"`
-	AverageOrderValue  float64 `json:"averageOrderValue"`
-	OrdersPerCustomer  float64 `json:"ordersPerCustomer"`
-}
-
-type TopCustomerRow struct {
-	Name        string  `json:"name"`
-	Email       string  `json:"email"`
-	Phone       string  `json:"phone"`
-	TotalOrders int     `json:"totalOrders"`
-	TotalSpent  float64 `json:"totalSpent"`
-}
-
-type AcquisitionSourceRow struct {
-	Source     string  `json:"source"`
-	Count      int     `json:"count"`
-	Percentage float64 `json:"percentage"`
-}
-
-type CustomerAnalyticsReport struct {
-	Period              ReportPeriod              `json:"period"`
-	Overview            CustomerAnalyticsOverview `json:"overview"`
-	TopCustomers        []TopCustomerRow          `json:"topCustomers"`
-	AcquisitionBySource []AcquisitionSourceRow    `json:"acquisitionBySource"`
-}
-
-// ==================== Cash Flow ====================
-
-type CashFlowDailyRow struct {
-	Date            string  `json:"date"`
-	Orders          int     `json:"orders"`
-	CashIn          float64 `json:"cashIn"`
-	TransactionFees float64 `json:"transactionFees"`
-	Expenses        float64 `json:"expenses"`
-	NetCashFlow     float64 `json:"netCashFlow"`
-}
-
-type CashFlowMethodRow struct {
-	Method string  `json:"method"`
-	Total  float64 `json:"total"`
-	Fee    float64 `json:"fee"`
-	Orders int     `json:"orders"`
-}
-
-type CashFlowSummary struct {
-	TotalOrders          int                 `json:"totalOrders"`
-	TotalCashIn          float64             `json:"totalCashIn"`
-	TotalTransactionFees float64             `json:"totalTransactionFees"`
-	TotalExpenses        float64             `json:"totalExpenses"`
-	TotalNetCashFlow     float64             `json:"totalNetCashFlow"`
-	ByMethod             []CashFlowMethodRow `json:"byMethod"`
-	Daily                []CashFlowDailyRow  `json:"daily"`
-}
-
-type CashFlowReport struct {
-	Summary CashFlowSummary `json:"summary"`
-}
-
-// ==================== Revenue Reports ====================
-
-type RevenuePeriodRow struct {
-	Date                string  `json:"date,omitempty"`
-	Month               string  `json:"month,omitempty"`
-	Year                int     `json:"year,omitempty"`
-	TotalSales          float64 `json:"totalSales"`
-	TotalNetSales       float64 `json:"totalNetSales"`
-	TotalCOGS           float64 `json:"totalCOGS"`
-	TotalOrders         int     `json:"totalOrders"`
-	TotalDiscount       float64 `json:"totalDiscount"`
-	TotalTransactionFee float64 `json:"totalTransactionFee"`
-	TotalExpenses       float64 `json:"totalExpenses"`
-	TotalOtherIncome    float64 `json:"totalOtherIncome"`
-	GrossProfit         float64 `json:"grossProfit"`
-	GrossProfitMargin   float64 `json:"grossProfitMargin"`
-	NetProfit           float64 `json:"netProfit"`
-	NetProfitMargin     float64 `json:"netProfitMargin"`
-}
-
-type YearlyRevenueSummary struct {
-	TotalSales          float64 `json:"totalSales"`
-	TotalNetSales       float64 `json:"totalNetSales"`
-	TotalCOGS           float64 `json:"totalCOGS"`
-	TotalOrders         int     `json:"totalOrders"`
-	TotalDiscount       float64 `json:"totalDiscount"`
-	TotalTransactionFee float64 `json:"totalTransactionFee"`
-	TotalExpenses       float64 `json:"totalExpenses"`
-	TotalOtherIncome    float64 `json:"totalOtherIncome"`
-	OverallGrossProfit  float64 `json:"overallGrossProfit"`
-	OverallGrossMargin  float64 `json:"overallGrossMargin"`
-	OverallNetProfit    float64 `json:"overallNetProfit"`
-	OverallNetMargin    float64 `json:"overallNetMargin"`
-	GrossProfit         float64 `json:"grossProfit"`
-	GrossProfitMargin   float64 `json:"grossProfitMargin"`
-	NetProfit           float64 `json:"netProfit"`
-	NetProfitMargin     float64 `json:"netProfitMargin"`
-}
-
-type DailyRevenueReport struct {
-	Daily   []RevenuePeriodRow `json:"daily"`
-	Summary RevenuePeriodRow   `json:"summary"`
-}
-
-type MonthlyRevenueReport struct {
-	Monthly []RevenuePeriodRow `json:"monthly"`
-	Summary RevenuePeriodRow   `json:"summary"`
-}
-
-type YearlyRevenueReport struct {
-	Yearly  []RevenuePeriodRow   `json:"yearly"`
-	Summary YearlyRevenueSummary `json:"summary"`
-}
-
 // ==================== Profit & Loss ====================
 
 type PNLRevenue struct {
@@ -320,40 +143,10 @@ type ProfitLossReport struct {
 	NetProfitMargin   float64              `json:"netProfitMargin"`
 }
 
-// ==================== Stock Reports ====================
-
-type StockReportItem struct {
-	ID          string  `json:"id"`
-	ProductID   string  `json:"productId"`
-	ProductName string  `json:"productName"`
-	VariantID   string  `json:"variantId"`
-	VariantName string  `json:"variantName"`
-	Size        string  `json:"size"`
-	StockID     string  `json:"stockId"`
-	StockName   string  `json:"stockName"`
-	Quantity    int     `json:"quantity"`
-	Threshold   int     `json:"threshold,omitempty"`
-	BuyingPrice float64 `json:"buyingPrice,omitempty"`
-	Valuation   float64 `json:"valuation,omitempty"`
-}
-
-type StockReportSummary struct {
-	TotalProducts  int     `json:"totalProducts"`
-	TotalQuantity  int     `json:"totalQuantity"`
-	TotalValuation float64 `json:"totalValuation"`
-}
-
-type StockReport struct {
-	Stock   []StockReportItem  `json:"stock"`
-	Summary StockReportSummary `json:"summary"`
-}
-
-// ==================== Sales Reports ====================
+// ==================== Daily Sales Summary ====================
 
 type SalesSummaryRow struct {
 	Date              string  `json:"date,omitempty"`
-	Month             string  `json:"month,omitempty"`
-	Year              int     `json:"year,omitempty"`
 	Orders            int     `json:"orders"`
 	Sales             float64 `json:"sales"`
 	NetSales          float64 `json:"netSales"`
@@ -367,102 +160,23 @@ type SalesSummaryRow struct {
 	ItemsSold         int     `json:"itemsSold"`
 }
 
-type SalesYearlyBucket struct {
-	SalesSummaryRow
-	Monthly []SalesSummaryRow `json:"monthly"`
-}
-
 type SalesSummaryTotals struct {
-	TotalOrders       int                 `json:"totalOrders"`
-	TotalSales        float64             `json:"totalSales"`
-	TotalNetSales     float64             `json:"totalNetSales"`
-	TotalCOGS         float64             `json:"totalCOGS"`
-	TotalGrossProfit  float64             `json:"totalGrossProfit"`
-	TotalGrossProfitM float64             `json:"totalGrossProfitMargin"`
-	AverageOrderValue float64             `json:"averageOrderValue"`
-	TotalShipping     float64             `json:"totalShipping"`
-	TotalDiscount     float64             `json:"totalDiscount"`
-	TotalTransactionF float64             `json:"totalTransactionFee"`
-	TotalItemsSold    int                 `json:"totalItemsSold"`
-	Daily             []SalesSummaryRow   `json:"daily,omitempty"`
-	Monthly           []SalesSummaryRow   `json:"monthly,omitempty"`
-	Yearly            []SalesYearlyBucket `json:"yearly,omitempty"`
+	TotalOrders       int               `json:"totalOrders"`
+	TotalSales        float64           `json:"totalSales"`
+	TotalNetSales     float64           `json:"totalNetSales"`
+	TotalCOGS         float64           `json:"totalCOGS"`
+	TotalGrossProfit  float64           `json:"totalGrossProfit"`
+	TotalGrossProfitM float64           `json:"totalGrossProfitMargin"`
+	AverageOrderValue float64           `json:"averageOrderValue"`
+	TotalShipping     float64           `json:"totalShipping"`
+	TotalDiscount     float64           `json:"totalDiscount"`
+	TotalTransactionF float64           `json:"totalTransactionFee"`
+	TotalItemsSold    int               `json:"totalItemsSold"`
+	Daily             []SalesSummaryRow `json:"daily,omitempty"`
 }
 
 type SalesSummaryEnvelope struct {
 	Summary SalesSummaryTotals `json:"summary"`
-}
-
-type TopSellingProductRow struct {
-	ProductID         string  `json:"productId"`
-	Name              string  `json:"name"`
-	VariantName       string  `json:"variantName"`
-	Brand             string  `json:"brand"`
-	Category          string  `json:"category"`
-	TotalQuantity     int     `json:"totalQuantity"`
-	TotalSales        float64 `json:"totalSales"`
-	TotalNetSales     float64 `json:"totalNetSales"`
-	TotalCOGS         float64 `json:"totalCOGS"`
-	TotalGrossProfit  float64 `json:"totalGrossProfit"`
-	GrossProfitMargin float64 `json:"grossProfitMargin"`
-	TotalDiscount     float64 `json:"totalDiscount"`
-}
-
-type BrandSalesRow struct {
-	Brand             string  `json:"brand"`
-	TotalOrders       int     `json:"totalOrders"`
-	TotalQuantity     int     `json:"totalQuantity"`
-	TotalSales        float64 `json:"totalSales"`
-	TotalNetSales     float64 `json:"totalNetSales"`
-	TotalCOGS         float64 `json:"totalCOGS"`
-	TotalGrossProfit  float64 `json:"totalGrossProfit"`
-	GrossProfitMargin float64 `json:"grossProfitMargin"`
-	TotalDiscount     float64 `json:"totalDiscount"`
-}
-
-type CategorySalesRow struct {
-	Category          string  `json:"category"`
-	TotalOrders       int     `json:"totalOrders"`
-	TotalQuantity     int     `json:"totalQuantity"`
-	TotalSales        float64 `json:"totalSales"`
-	TotalNetSales     float64 `json:"totalNetSales"`
-	TotalCOGS         float64 `json:"totalCOGS"`
-	TotalGrossProfit  float64 `json:"totalGrossProfit"`
-	GrossProfitMargin float64 `json:"grossProfitMargin"`
-	TotalDiscount     float64 `json:"totalDiscount"`
-}
-
-type PaymentMethodSalesRow struct {
-	PaymentMethod string  `json:"paymentMethod"`
-	TotalAmount   float64 `json:"totalAmount"`
-	TotalOrders   int     `json:"totalOrders"`
-	Transactions  int     `json:"transactions"`
-}
-
-type SalesVsDiscountRow struct {
-	Period              string  `json:"period"`
-	TotalOrders         int     `json:"totalOrders"`
-	TotalSales          float64 `json:"totalSales"`
-	TotalNetSales       float64 `json:"totalNetSales"`
-	TotalDiscount       float64 `json:"totalDiscount"`
-	TotalTransactionFee float64 `json:"totalTransactionFee"`
-}
-
-type RefundReturnRow struct {
-	OrderID      string  `json:"orderId"`
-	Status       string  `json:"status"`
-	RefundAmount float64 `json:"refundAmount"`
-	Restocked    bool    `json:"restocked"`
-	RestockedAt  string  `json:"restockedAt,omitempty"`
-	CreatedAt    string  `json:"createdAt"`
-}
-
-type RefundsReturnsReport struct {
-	TotalOrders         int               `json:"totalOrders"`
-	TotalRefundAmount   float64           `json:"totalRefundAmount"`
-	TotalRestockedItems int               `json:"totalRestockedItems"`
-	Items               []RefundReturnRow `json:"items"`
-	Data                []RefundReturnRow `json:"data"`
 }
 
 // ==================== AI Request / Response ====================
