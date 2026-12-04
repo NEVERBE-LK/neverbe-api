@@ -1,0 +1,134 @@
+name: Server CI & Deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Vet, Test & Build
+    runs-on: ubuntu-latest
+
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: test_root_password
+          MARIADB_DATABASE: neverbe_testing
+          MARIADB_USER: neverbe_dev
+          MARIADB_PASSWORD: neverbe_dev_pass
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Load database schema
+        run: |
+          mysql --protocol=TCP -h 127.0.0.1 -P 3306 -u neverbe_dev -pneverbe_dev_pass \
+            --default-character-set=utf8mb4 neverbe_testing < migrations/001_initial_schema.sql
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & integration tests
+        env:
+          MYSQL_TEST_DSN: "neverbe_dev:neverbe_dev_pass@tcp(127.0.0.1:3306)/neverbe_testing?parseTime=true&loc=UTC&charset=utf8mb4"
+        run: go test -race -count=1 ./...
+
+      - name: Build Linux binary
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/server ./cmd/server
+
+      - name: Upload built binary
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-server-${{ github.sha }}
+          path: bin/server
+          retention-days: 5
+
+  deploy:
+    name: Deploy to Hetzner
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Download built binary
+        uses: actions/download-artifact@v4
+        with:
+          name: api-server-${{ github.sha }}
+          path: ./dist
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.HETZNER_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.HETZNER_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload release & atomic swap with rollback
+        env:
+          HOST: ${{ secrets.HETZNER_HOST }}
+          USER: ${{ secrets.HETZNER_USER }}
+          SHA: ${{ github.sha }}
+        run: |
+          RELEASE_DIR="/opt/neverbe/releases/${SHA}"
+          ssh "${USER}@${HOST}" "mkdir -p '${RELEASE_DIR}'"
+          scp ./dist/server "${USER}@${HOST}:${RELEASE_DIR}/api-server"
+
+          ssh "${USER}@${HOST}" bash -s -- "${RELEASE_DIR}" <<'EOF'
+          set -euo pipefail
+          RELEASE_DIR="$1"
+          CURRENT_LINK="/opt/neverbe/current"
+          PREV_TARGET=""
+
+          if [ -L "${CURRENT_LINK}" ]; then
+            PREV_TARGET="$(readlink -f "${CURRENT_LINK}")"
+          fi
+
+          chmod +x "${RELEASE_DIR}/api-server"
+          ln -sfn "${RELEASE_DIR}" "${CURRENT_LINK}"
+          sudo systemctl restart neverbe-api
+
+          HEALTHY=0
+          for i in $(seq 1 10); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              HEALTHY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${HEALTHY}" -ne 1 ]; then
+            echo "Health check failed! Rolling back..."
+            if [ -n "${PREV_TARGET}" ] && [ -d "${PREV_TARGET}" ]; then
+              ln -sfn "${PREV_TARGET}" "${CURRENT_LINK}"
+              sudo systemctl restart neverbe-api
+            fi
+            exit 1
+          fi
+
+          ls -1dt /opt/neverbe/releases/* | tail -n +6 | xargs -r rm -rf
+          echo "Deployed ${RELEASE_DIR} successfully."
+          EOF

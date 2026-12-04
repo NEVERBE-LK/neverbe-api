@@ -29,6 +29,7 @@ func testMD5Upper(in string) string {
 
 func TestWebCatalogNavigationAndReviews(t *testing.T) {
 	env := newTestEnv(t)
+	env.seedStockAndProduct(5, 2500, 4500)
 
 	// Listed products & omission of buyingPrice
 	w := env.doReq(http.MethodGet, "/api/v1/web/products?page=1&size=5", "", nil, "")
