@@ -1,0 +1,7 @@
+.env
+.env.testing
+.env.production
+bin/
+*.exe
+*.out
+tmp/

@@ -1,0 +1,183 @@
+package config
+
+import (
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config holds runtime configuration loaded from environment variables.
+type Config struct {
+	Port              string
+	Env               string
+	MySQLDSN          string
+	MySQLMaxOpenConns int
+	MySQLMaxIdleConns int
+	MySQLConnMaxLife  time.Duration
+	R2AccountID       string
+	R2AccessKeyID     string
+	R2SecretAccessKey string
+	R2BucketName      string
+	R2PublicURL       string
+	R2KeyPrefix       string
+	AllowedOrigins    []string
+	JWTSecret         string
+	JWTTTL            time.Duration
+
+	// External integrations & messaging
+	MailtrapAPIKey     string
+	MailFrom           string
+	MailFromName       string
+	TextAPIKey         string
+	PayHereMerchantID  string
+	PayHereSecret      string
+	PayHereURL         string
+	PayHereSandbox     bool
+	KokoAPIKey         string
+	KokoMerchantID     string
+	KokoPrivateKey     string
+	KokoPublicKey      string
+	KokoRedirectURL    string
+	GeminiAPIKey       string
+	GooglePlacesAPIKey string
+	RecaptchaSecretKey string
+	EncryptionKey      string
+	WebBaseURL         string
+	ERPBaseURL         string
+	POSBaseURL         string
+	APIURL             string
+}
+
+// ProductionAllowedOrigins returns the production CORS origin whitelist across Storefront, ERP, and POS.
+func ProductionAllowedOrigins() []string {
+	return []string{
+		"https://neverbe.lk",
+		"https://www.neverbe.lk",
+		"https://erp.neverbe.lk",
+		"https://www.erp.neverbe.lk",
+		"https://pos.neverbe.lk",
+		"https://www.pos.neverbe.lk",
+	}
+}
+
+func resolveAllowedOrigins(env string) []string {
+	if raw := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS")); raw != "" {
+		return splitCSV(raw)
+	}
+	if strings.EqualFold(env, "production") {
+		return ProductionAllowedOrigins()
+	}
+	return []string{"*"}
+}
+
+// Load reads environment variables into a Config with safe defaults.
+func Load() Config {
+	env := getEnv("APP_ENV", "testing")
+	jwtSecret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	if jwtSecret == "" && !strings.EqualFold(env, "production") {
+		jwtSecret = "neverbe-testing-jwt-secret-change-me"
+	}
+
+	mailtrapKey := strings.TrimSpace(os.Getenv("MAILTRAP_API_KEY"))
+	if mailtrapKey == "" {
+		mailtrapKey = strings.TrimSpace(os.Getenv("MAILTRAP_TOKEN"))
+	}
+
+	return Config{
+		Port:              getEnv("PORT", "8080"),
+		Env:               env,
+		MySQLDSN:          os.Getenv("MYSQL_DSN"),
+		MySQLMaxOpenConns: getEnvInt("MYSQL_MAX_OPEN_CONNS", 25),
+		MySQLMaxIdleConns: getEnvInt("MYSQL_MAX_IDLE_CONNS", 10),
+		MySQLConnMaxLife:  time.Duration(getEnvInt("MYSQL_CONN_MAX_LIFETIME_SEC", 300)) * time.Second,
+		R2AccountID:       os.Getenv("R2_ACCOUNT_ID"),
+		R2AccessKeyID:     os.Getenv("R2_ACCESS_KEY_ID"),
+		R2SecretAccessKey: os.Getenv("R2_SECRET_ACCESS_KEY"),
+		R2BucketName:      os.Getenv("R2_BUCKET_NAME"),
+		R2PublicURL:       strings.TrimRight(os.Getenv("R2_PUBLIC_URL"), "/"),
+		R2KeyPrefix:       strings.Trim(os.Getenv("R2_KEY_PREFIX"), "/"),
+		AllowedOrigins:    resolveAllowedOrigins(env),
+		JWTSecret:         jwtSecret,
+		JWTTTL:            time.Duration(getEnvInt("JWT_TTL_HOURS", 24)) * time.Hour,
+
+		MailtrapAPIKey:     mailtrapKey,
+		MailFrom:           getEnv("MAIL_FROM", "orders@neverbe.lk"),
+		MailFromName:       getEnv("MAIL_FROM_NAME", "Neverbe"),
+		TextAPIKey:         strings.TrimSpace(os.Getenv("TEXT_API_KEY")),
+		PayHereMerchantID:  strings.TrimSpace(os.Getenv("PAYHERE_MERCHANT_ID")),
+		PayHereSecret:      strings.TrimSpace(os.Getenv("PAYHERE_MERCHANT_SECRET")),
+		PayHereURL:         firstNonEmptyEnv("PAYHERE_URL", "NEXT_PUBLIC_PAYHERE_URL", "https://www.payhere.lk/pay/checkout"),
+		PayHereSandbox:     strings.EqualFold(getEnv("PAYHERE_SANDBOX", ""), "true"),
+		KokoAPIKey:         strings.TrimSpace(os.Getenv("KOKO_API_KEY")),
+		KokoMerchantID:     strings.TrimSpace(os.Getenv("KOKO_MERCHANT_ID")),
+		KokoPrivateKey:     strings.TrimSpace(os.Getenv("KOKO_PRIVATE_KEY")),
+		KokoPublicKey:      strings.TrimSpace(os.Getenv("KOKO_PUBLIC_KEY")),
+		KokoRedirectURL:    firstNonEmptyEnv("KOKO_REDIRECT_URL", "NEXT_PUBLIC_KOKO_REDIRECT_URL", "https://prodapi.paykoko.com/api/merchants/orderCreate"),
+		GeminiAPIKey:       strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GooglePlacesAPIKey: strings.TrimSpace(os.Getenv("GOOGLE_PLACES_API_KEY")),
+		RecaptchaSecretKey: strings.TrimSpace(os.Getenv("RECAPTCHA_SECRET_KEY")),
+		EncryptionKey:      strings.TrimSpace(os.Getenv("ENCRYPTION_KEY")),
+		WebBaseURL:         strings.TrimRight(getEnv("WEB_BASE_URL", "https://neverbe.lk"), "/"),
+		ERPBaseURL:         strings.TrimRight(getEnv("ERP_BASE_URL", "https://erp.neverbe.lk"), "/"),
+		POSBaseURL:         strings.TrimRight(getEnv("POS_BASE_URL", "https://pos.neverbe.lk"), "/"),
+		APIURL:             strings.TrimRight(getEnv("API_URL", "https://api.neverbe.lk"), "/"),
+	}
+}
+
+func firstNonEmptyEnv(primary, secondary, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
+		return v
+	}
+	if secondary != "" {
+		if v := strings.TrimSpace(os.Getenv(secondary)); v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
+func (c Config) IsProduction() bool {
+	return strings.EqualFold(c.Env, "production")
+}
+
+func (c Config) IsTesting() bool {
+	return strings.EqualFold(c.Env, "testing")
+}
+
+func (c Config) HasR2() bool {
+	return c.R2AccountID != "" && c.R2AccessKeyID != "" && c.R2SecretAccessKey != "" && c.R2BucketName != ""
+}
+
+func getEnv(key, fallback string) string {
+	if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+		return val
+	}
+	return fallback
+}
+
+func getEnvInt(key string, fallback int) int {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(val)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"*"}
+	}
+	return out
+}
