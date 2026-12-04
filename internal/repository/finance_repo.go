@@ -116,16 +116,25 @@ func (r *FinanceRepository) CreateBankAccount(ctx context.Context, b domain.Bank
 	if b.Currency == "" {
 		b.Currency = "LKR"
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO bank_accounts (ref, account_name, bank_name, account_number, account_type, current_balance, currency, status, notes, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		b.ID, b.AccountName, b.BankName, b.AccountNumber, b.AccountType, b.CurrentBalance, b.Currency, boolToTinyInt(b.Status), emptyToNull(b.Notes), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO bank_accounts (ref, account_name, bank_name, account_number, account_type, current_balance, currency, status, notes, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), b.AccountName, b.BankName, b.AccountNumber, b.AccountType, b.CurrentBalance, b.Currency, boolToTinyInt(b.Status), emptyToNull(b.Notes), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "bank_accounts", id, auth.RefPrefixBankAccount)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindBankAccountByRef(ctx, b.ID)
+	return r.FindBankAccountByRef(ctx, createdRef)
 }
 
 func (r *FinanceRepository) UpdateBankAccount(ctx context.Context, ref string, b domain.BankAccount) (*domain.BankAccount, error) {
@@ -213,16 +222,25 @@ func (r *FinanceRepository) CreateExpenseCategory(ctx context.Context, ec domain
 	if ec.Type == "" {
 		ec.Type = "expense"
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO expense_categories (ref, name, description, type, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-		ec.ID, ec.Name, emptyToNull(ec.Description), ec.Type, boolToTinyInt(ec.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO expense_categories (ref, name, description, type, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), ec.Name, emptyToNull(ec.Description), ec.Type, boolToTinyInt(ec.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "expense_categories", id, auth.RefPrefixExpenseCategory)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindExpenseCategoryByRef(ctx, ec.ID)
+	return r.FindExpenseCategoryByRef(ctx, createdRef)
 }
 
 func (r *FinanceRepository) UpdateExpenseCategory(ctx context.Context, ref string, ec domain.ExpenseCategory) (*domain.ExpenseCategory, error) {
@@ -365,24 +383,33 @@ func (r *FinanceRepository) CreatePettyCash(ctx context.Context, e domain.PettyC
 	if e.Status == "" {
 		e.Status = "APPROVED"
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO expenses (
-		    ref, expense_date, amount, attachment, category, category_ref,
-		    sub_category, sub_category_ref, expense_for, note, payment_method, payment_method_ref,
-		    bank_account_ref, bank_account_name, type, status, voucher_no, payee, rejection_reason,
-		    stock_ref, created_by, updated_by, is_deleted, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		e.ID, expDate, e.Amount, emptyToNull(e.Attachment), emptyToNull(e.Category), emptyToNull(e.CategoryID),
-		emptyToNull(e.SubCategory), emptyToNull(e.SubCategoryID), emptyToNull(e.For), emptyToNull(e.Note),
-		emptyToNull(e.PaymentMethod), emptyToNull(e.PaymentMethodID), emptyToNull(e.BankAccountID), emptyToNull(e.BankAccountName),
-		e.Type, e.Status, emptyToNull(e.VoucherNo), emptyToNull(e.Payee), emptyToNull(e.RejectionReason),
-		emptyToNull(e.StockID), emptyToNull(e.CreatedBy), emptyToNull(e.UpdatedBy), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO expenses (
+			    ref, expense_date, amount, attachment, category, category_ref,
+			    sub_category, sub_category_ref, expense_for, note, payment_method, payment_method_ref,
+			    bank_account_ref, bank_account_name, type, status, voucher_no, payee, rejection_reason,
+			    stock_ref, created_by, updated_by, is_deleted, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), expDate, e.Amount, emptyToNull(e.Attachment), emptyToNull(e.Category), emptyToNull(e.CategoryID),
+			emptyToNull(e.SubCategory), emptyToNull(e.SubCategoryID), emptyToNull(e.For), emptyToNull(e.Note),
+			emptyToNull(e.PaymentMethod), emptyToNull(e.PaymentMethodID), emptyToNull(e.BankAccountID), emptyToNull(e.BankAccountName),
+			e.Type, e.Status, emptyToNull(e.VoucherNo), emptyToNull(e.Payee), emptyToNull(e.RejectionReason),
+			emptyToNull(e.StockID), emptyToNull(e.CreatedBy), emptyToNull(e.UpdatedBy), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "expenses", id, auth.RefPrefixExpense)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindPettyCashByRef(ctx, e.ID)
+	return r.FindPettyCashByRef(ctx, createdRef)
 }
 
 func (r *FinanceRepository) UpdatePettyCash(ctx context.Context, ref string, e domain.PettyCashEntry) (*domain.PettyCashEntry, error) {
@@ -514,22 +541,31 @@ func (r *FinanceRepository) CreateSupplierInvoice(ctx context.Context, inv domai
 	if inv.Currency == "" {
 		inv.Currency = "LKR"
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO supplier_invoices (
-		    ref, invoice_number, supplier_id, supplier_ref, supplier_name, purchase_order_id, purchase_order_ref,
-		    issue_date, due_date, amount, paid_amount, balance, currency, status, notes, attachment,
-		    is_deleted, created_by, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-		inv.ID, inv.InvoiceNumber, supID, inv.SupplierID, emptyToNull(inv.SupplierName), poID, emptyToNull(inv.PurchaseOrderID),
-		parseNullableTime(inv.IssueDate), parseNullableTime(inv.DueDate),
-		inv.Amount, inv.PaidAmount, inv.Balance, inv.Currency, inv.Status,
-		emptyToNull(inv.Notes), emptyToNull(inv.Attachment), emptyToNull(inv.CreatedBy), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO supplier_invoices (
+			    ref, invoice_number, supplier_id, supplier_ref, supplier_name, purchase_order_id, purchase_order_ref,
+			    issue_date, due_date, amount, paid_amount, balance, currency, status, notes, attachment,
+			    is_deleted, created_by, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+			auth.NewTempRef(), inv.InvoiceNumber, supID, inv.SupplierID, emptyToNull(inv.SupplierName), poID, emptyToNull(inv.PurchaseOrderID),
+			parseNullableTime(inv.IssueDate), parseNullableTime(inv.DueDate),
+			inv.Amount, inv.PaidAmount, inv.Balance, inv.Currency, inv.Status,
+			emptyToNull(inv.Notes), emptyToNull(inv.Attachment), emptyToNull(inv.CreatedBy), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "supplier_invoices", id, auth.RefPrefixSupplierInvoice)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindSupplierInvoiceByRef(ctx, inv.ID)
+	return r.FindSupplierInvoiceByRef(ctx, createdRef)
 }
 
 func (r *FinanceRepository) UpdateSupplierInvoice(ctx context.Context, ref string, inv domain.SupplierInvoice) (*domain.SupplierInvoice, error) {
@@ -597,16 +633,21 @@ func (r *FinanceRepository) RecordInvoicePaymentTx(ctx context.Context, invRef s
 		if desc == "" {
 			desc = "Payment for Invoice #" + invNum
 		}
-		if _, err := tx.ExecContext(
+		resPay, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO payment_records (ref, type, amount, record_date, category, description, related_ref, related_collection, bank_account_ref, bank_account_name, payment_method, created_by, created_at)
 			 VALUES (?, 'expense', ?, ?, 'Supplier Payment', ?, ?, 'supplier_invoices', ?, ?, ?, ?, ?)`,
-			auth.NewRef("pay-", 8, false), amount, now, desc, invRef, emptyToNull(bankAccountRef), emptyToNull(bankName), payMethod, emptyToNull(actorRef), now,
-		); err != nil {
+			auth.NewTempRef(), amount, now, desc, invRef, emptyToNull(bankAccountRef), emptyToNull(bankName), payMethod, emptyToNull(actorRef), now,
+		)
+		if err != nil {
+			return err
+		}
+		payID, _ := resPay.LastInsertId()
+		if _, err := database.AssignRefTx(ctx, tx, "payment_records", payID, auth.RefPrefixPaymentRecord); err != nil {
 			return err
 		}
 
-		_, err := tx.ExecContext(
+		_, err = tx.ExecContext(
 			ctx,
 			`UPDATE supplier_invoices SET paid_amount = ?, balance = ?, status = ?, updated_at = UTC_TIMESTAMP(3) WHERE ref = ?`,
 			newPaid, newBal, newStatus, invRef,
@@ -677,17 +718,26 @@ func (r *FinanceRepository) CreatePaymentMethod(ctx context.Context, pm domain.P
 	if len(pm.Available) == 0 {
 		pm.Available = []string{"Store"}
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO payment_methods (ref, payment_id, name, description, fee, customer_fee, image_url, available, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		pm.ID, pm.PaymentID, pm.Name, emptyToNull(pm.Description), pm.Fee, pm.CustomerFee, emptyToNull(pm.ImageURL),
-		marshalJSONRequired(pm.Available, "[]"), boolToTinyInt(pm.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO payment_methods (ref, payment_id, name, description, fee, customer_fee, image_url, available, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), pm.PaymentID, pm.Name, emptyToNull(pm.Description), pm.Fee, pm.CustomerFee, emptyToNull(pm.ImageURL),
+			marshalJSONRequired(pm.Available, "[]"), boolToTinyInt(pm.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "payment_methods", id, auth.RefPrefixPaymentMethod)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindPaymentMethodByRefOrID(ctx, pm.ID)
+	return r.FindPaymentMethodByRefOrID(ctx, createdRef)
 }
 
 func (r *FinanceRepository) UpdatePaymentMethod(ctx context.Context, idOrRef string, pm domain.PaymentMethod) error {

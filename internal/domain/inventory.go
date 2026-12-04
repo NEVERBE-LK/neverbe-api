@@ -49,7 +49,6 @@ type PurchaseOrderItem struct {
 // PurchaseOrder represents a PO in `purchase_orders`.
 type PurchaseOrder struct {
 	ID             string              `json:"id"`
-	PONumber       string              `json:"poNumber"`
 	SupplierID     string              `json:"supplierId"`
 	SupplierName   string              `json:"supplierName"`
 	StockID        string              `json:"stockId,omitempty"`
@@ -88,9 +87,7 @@ type GRNItem struct {
 // GRN represents a Goods Received Note in `grns`.
 type GRN struct {
 	ID               string    `json:"id"`
-	GRNNumber        string    `json:"grnNumber"`
 	PurchaseOrderID  string    `json:"purchaseOrderId"`
-	PONumber         string    `json:"poNumber"`
 	SupplierID       string    `json:"supplierId"`
 	SupplierName     string    `json:"supplierName"`
 	Items            []GRNItem `json:"items"`
@@ -126,21 +123,20 @@ type AdjustmentItem struct {
 
 // InventoryAdjustment represents a stock adjustment document in `inventory_adjustments`.
 type InventoryAdjustment struct {
-	ID               string           `json:"id"`
-	AdjustmentNumber string           `json:"adjustmentNumber"`
-	Type             string           `json:"type"`
-	Items            []AdjustmentItem `json:"items"`
-	Reason           string           `json:"reason,omitempty"`
-	Notes            string           `json:"notes,omitempty"`
-	AdjustedBy       string           `json:"adjustedBy,omitempty"`
-	AdjustedByName   string           `json:"adjustedByName,omitempty"`
-	ApprovedBy       string           `json:"approvedBy,omitempty"`
-	ApprovedByName   string           `json:"approvedByName,omitempty"`
-	ApprovedAt       string           `json:"approvedAt,omitempty"`
-	RejectedBy       string           `json:"rejectedBy,omitempty"`
-	RejectedByName   string           `json:"rejectedByName,omitempty"`
-	RejectedAt       string           `json:"rejectedAt,omitempty"`
-	Status           string           `json:"status"`
-	CreatedAt        string           `json:"createdAt"`
-	UpdatedAt        string           `json:"updatedAt"`
+	ID             string           `json:"id"`
+	Type           string           `json:"type"`
+	Items          []AdjustmentItem `json:"items"`
+	Reason         string           `json:"reason,omitempty"`
+	Notes          string           `json:"notes,omitempty"`
+	AdjustedBy     string           `json:"adjustedBy,omitempty"`
+	AdjustedByName string           `json:"adjustedByName,omitempty"`
+	ApprovedBy     string           `json:"approvedBy,omitempty"`
+	ApprovedByName string           `json:"approvedByName,omitempty"`
+	ApprovedAt     string           `json:"approvedAt,omitempty"`
+	RejectedBy     string           `json:"rejectedBy,omitempty"`
+	RejectedByName string           `json:"rejectedByName,omitempty"`
+	RejectedAt     string           `json:"rejectedAt,omitempty"`
+	Status         string           `json:"status"`
+	CreatedAt      string           `json:"createdAt"`
+	UpdatedAt      string           `json:"updatedAt"`
 }

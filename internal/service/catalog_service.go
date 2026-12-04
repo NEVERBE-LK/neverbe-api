@@ -121,10 +121,9 @@ func (s *CatalogService) CreateBrand(ctx context.Context, input domain.Brand, lo
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Brand name is required")
 	}
-	ref := auth.NewRef("br-", 8, false)
 	logoURL := input.LogoURL
 	if logo != nil {
-		key := fmt.Sprintf("brands/%s/logo_%d%s", ref, time.Now().UnixMilli(), safeFileExt(logo.Filename))
+		key := fmt.Sprintf("brands/uploads/%d_%s/logo%s", time.Now().UnixMilli(), auth.NewRef("", 8, true), safeFileExt(logo.Filename))
 		u, err := s.uploadFile(ctx, logo, key)
 		if err != nil {
 			return nil, err
@@ -132,7 +131,6 @@ func (s *CatalogService) CreateBrand(ctx context.Context, input domain.Brand, lo
 		logoURL = u
 	}
 	created, err := s.repo.CreateBrand(ctx, domain.Brand{
-		ID:          ref,
 		Name:        strings.TrimSpace(input.Name),
 		Description: strings.TrimSpace(input.Description),
 		LogoURL:     logoURL,
@@ -243,7 +241,6 @@ func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Catego
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Name is required")
 	}
-	ref := auth.NewRef("c-", 8, true)
 	imgURL := input.ImageURL
 	if file != nil {
 		key := fmt.Sprintf("categories/%d_%s", time.Now().UnixMilli(), sanitizeFilename(file.Filename))
@@ -258,7 +255,6 @@ func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Catego
 		status = true
 	}
 	created, err := s.repo.CreateCategory(ctx, domain.Category{
-		ID:          ref,
 		Name:        strings.TrimSpace(input.Name),
 		Description: strings.TrimSpace(input.Description),
 		ImageURL:    imgURL,
@@ -361,9 +357,7 @@ func (s *CatalogService) CreateSize(ctx context.Context, input domain.Size) (*do
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Size name is required")
 	}
-	ref := auth.NewRef("sz-", 8, false)
 	created, err := s.repo.CreateSize(ctx, domain.Size{
-		ID:     ref,
 		Name:   strings.TrimSpace(input.Name),
 		Status: input.Status,
 	})
@@ -444,9 +438,7 @@ func (s *CatalogService) CreateStock(ctx context.Context, input domain.Stock) (*
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Stock location name is required")
 	}
-	ref := auth.NewRef("stock-", 8, false)
 	created, err := s.repo.CreateStock(ctx, domain.Stock{
-		ID:      ref,
 		Name:    strings.TrimSpace(input.Name),
 		Address: strings.TrimSpace(input.Address),
 		Tags:    input.Tags,
@@ -564,15 +556,12 @@ func (s *CatalogService) CreateProduct(ctx context.Context, input domain.Product
 		return nil, apperror.BadRequest("Thumbnail file is required")
 	}
 
-	ref := auth.NewRef("p-", 8, true)
-	key := fmt.Sprintf("products/%s/thumbnail/thumb_%d%s", ref, time.Now().UnixMilli(), safeFileExt(thumb.Filename))
+	key := fmt.Sprintf("products/uploads/%d_%s/thumb%s", time.Now().UnixMilli(), auth.NewRef("", 8, true), safeFileExt(thumb.Filename))
 	url, err := s.uploadFile(ctx, thumb, key)
 	if err != nil {
 		return nil, err
 	}
 
-	input.ID = ref
-	input.ProductID = ref
 	input.Thumbnail = domain.ImageInfo{Order: 0, URL: url, File: key}
 	input.Tags = syncProductTags(input, input.Tags)
 	input.AvailableSizes = collectAvailableSizes(input.Variants)
@@ -763,7 +752,7 @@ func (s *CatalogService) PrepareAddedVariant(ctx context.Context, productRef str
 		return nil, apperror.BadRequest("Variant name is required")
 	}
 
-	variantRef := auth.NewRef("var-", 8, true)
+	variantRef := auth.NewRef("var_", 8, true)
 	imgs := append([]domain.ImageInfo(nil), input.Images...)
 	for _, f := range files {
 		fileID := auth.NewRef("", 8, true)

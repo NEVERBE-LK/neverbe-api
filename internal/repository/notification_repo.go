@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"server/internal/auth"
+	"server/internal/database"
 	"server/internal/domain"
 )
 
@@ -101,13 +102,20 @@ func (r *NotificationRepository) CreateERPNotification(ctx context.Context, typ,
 			metaJSON = string(b)
 		}
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO erp_notifications (ref, type, title, message, metadata, is_read, created_at)
-		 VALUES (?, ?, ?, ?, ?, 0, UTC_TIMESTAMP(3))`,
-		auth.NewRef("ntf-", 10, true), typ, title, message, metaJSON,
-	)
-	return err
+	return database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO erp_notifications (ref, type, title, message, metadata, is_read, created_at)
+			 VALUES (?, ?, ?, ?, ?, 0, UTC_TIMESTAMP(3))`,
+			auth.NewTempRef(), typ, title, message, metaJSON,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		_, err = database.AssignRefTx(ctx, tx, "erp_notifications", id, auth.RefPrefixERPNotification)
+		return err
+	})
 }
 
 func (r *NotificationRepository) ListNotificationsSentByOrder(ctx context.Context, orderRef string) ([]map[string]any, error) {

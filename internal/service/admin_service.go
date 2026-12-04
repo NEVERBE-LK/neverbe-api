@@ -81,8 +81,7 @@ func (s *AdminService) CreateUser(ctx context.Context, username, email, phone, p
 		return "", apperror.Internal("Failed to hash password", err)
 	}
 
-	ref := auth.NewRef("usr-", 10, false)
-	createdRef, err := s.repo.CreateUser(ctx, ref, strings.TrimSpace(username), email, phone, photoURL, roleRef, hash, status)
+	createdRef, err := s.repo.CreateUser(ctx, "", strings.TrimSpace(username), email, phone, photoURL, roleRef, hash, status)
 	if err != nil {
 		return "", apperror.Internal("Failed to create user", err)
 	}
@@ -373,7 +372,6 @@ func (s *AdminService) CreateSpammer(ctx context.Context, input domain.SpammerRe
 	if strings.TrimSpace(input.Reason) == "" {
 		input.Reason = "Manual Anti-Spam Blacklist"
 	}
-	input.ID = auth.NewRef("spm-", 8, false)
 	created, err := s.repo.CreateSpammer(ctx, input)
 	if err != nil {
 		return nil, apperror.Internal("Failed to create spammer record", err)

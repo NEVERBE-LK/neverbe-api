@@ -100,7 +100,6 @@ func (s *FinanceService) CreateBankAccount(ctx context.Context, input domain.Ban
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	input.ID = auth.NewRef("ba-", 8, false)
 	created, err := s.repo.CreateBankAccount(ctx, input)
 	if err != nil {
 		return nil, apperror.Internal("Failed to create bank account", err)
@@ -210,7 +209,6 @@ func (s *FinanceService) CreateExpenseCategory(ctx context.Context, input domain
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	input.ID = auth.NewRef("ec-", 8, false)
 	created, err := s.repo.CreateExpenseCategory(ctx, input)
 	if err != nil {
 		return nil, apperror.Internal("Failed to create expense category", err)
@@ -284,7 +282,6 @@ func (s *FinanceService) CreatePettyCash(ctx context.Context, input domain.Petty
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	input.ID = auth.NewRef("pc-", 8, false)
 	if input.CreatedBy == "" {
 		input.CreatedBy = actorName
 	}
@@ -464,7 +461,6 @@ func (s *FinanceService) CreateSupplierInvoice(ctx context.Context, input domain
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	input.ID = auth.NewRef("inv-", 8, false)
 	input.CreatedBy = actorRef
 	input.Balance = input.Amount - input.PaidAmount
 	if input.Balance <= 0 {
@@ -476,7 +472,7 @@ func (s *FinanceService) CreateSupplierInvoice(ctx context.Context, input domain
 		input.Status = "PENDING"
 	}
 	if attachment != nil && len(attachment.Data) > 0 {
-		key := fmt.Sprintf("invoices/%s/%d_%s", input.ID, time.Now().UTC().UnixMilli(), sanitizeFilename(attachment.Filename))
+		key := fmt.Sprintf("invoices/uploads/%d_%s_%s", time.Now().UTC().UnixMilli(), auth.NewRef("", 6, true), sanitizeFilename(attachment.Filename))
 		url, err := s.uploadFile(ctx, attachment, key)
 		if err != nil {
 			return nil, apperror.Internal("Failed to upload invoice attachment", err)
@@ -605,7 +601,6 @@ func (s *FinanceService) CreatePaymentMethod(ctx context.Context, input domain.P
 	if strings.TrimSpace(input.PaymentID) == "" {
 		input.PaymentID = auth.NewRef("pm-", 6, true)
 	}
-	input.ID = strings.ToLower(strings.TrimSpace(input.PaymentID))
 	if image != nil && len(image.Data) > 0 {
 		key := fmt.Sprintf("payment-methods/%s/%d%s", input.PaymentID, time.Now().UTC().UnixMilli(), safeFileExt(image.Filename))
 		url, err := s.uploadFile(ctx, image, key)

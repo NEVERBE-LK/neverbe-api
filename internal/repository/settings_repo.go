@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"time"
 
+	"server/internal/auth"
+	"server/internal/database"
 	"server/internal/domain"
 )
 
@@ -77,14 +79,24 @@ func (r *SettingsRepository) ListSliders(ctx context.Context) ([]domain.Slider, 
 
 func (r *SettingsRepository) CreateSlider(ctx context.Context, s domain.Slider) (*domain.Slider, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO sliders (ref, file_name, url, sort_order, created_at) VALUES (?, ?, ?, ?, ?)`,
-		s.ID, s.FileName, s.URL, s.SortOrder, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO sliders (ref, file_name, url, sort_order, created_at) VALUES (?, ?, ?, ?, ?)`,
+			auth.NewTempRef(), s.FileName, s.URL, s.SortOrder, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "sliders", id, auth.RefPrefixSlider)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	s.ID = createdRef
 	s.CreatedAt = formatRequiredTime(now)
 	return &s, nil
 }
@@ -174,16 +186,25 @@ func (r *SettingsRepository) FindShippingRuleByRef(ctx context.Context, ref stri
 	return &sr, nil
 }
 
-func (r *SettingsRepository) CreateShippingRule(ctx context.Context, sr domain.ShippingRule) error {
+func (r *SettingsRepository) CreateShippingRule(ctx context.Context, sr domain.ShippingRule) (string, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO shipping_rules (ref, name, min_weight, max_weight, rate, is_active, is_incremental, base_weight, per_kg_rate, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sr.ID, sr.Name, sr.MinWeight, sr.MaxWeight, sr.Rate, boolToTinyInt(sr.IsActive), boolToTinyInt(sr.IsIncremental),
-		sr.BaseWeight, sr.PerKgRate, now, now,
-	)
-	return err
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO shipping_rules (ref, name, min_weight, max_weight, rate, is_active, is_incremental, base_weight, per_kg_rate, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			auth.NewTempRef(), sr.Name, sr.MinWeight, sr.MaxWeight, sr.Rate, boolToTinyInt(sr.IsActive), boolToTinyInt(sr.IsIncremental),
+			sr.BaseWeight, sr.PerKgRate, now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "shipping_rules", id, auth.RefPrefixShippingRule)
+		return err
+	})
+	return createdRef, err
 }
 
 func (r *SettingsRepository) UpdateShippingRule(ctx context.Context, ref string, sr domain.ShippingRule) error {
@@ -337,15 +358,22 @@ func (r *SettingsRepository) FindLatestOTP(ctx context.Context, phoneKey string)
 	return &o, nil
 }
 
-func (r *SettingsRepository) CreateOTP(ctx context.Context, ref, phoneKey, email, otpHash, purpose string, expiresAt time.Time) error {
+func (r *SettingsRepository) CreateOTP(ctx context.Context, _ string, phoneKey, email, otpHash, purpose string, expiresAt time.Time) error {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO otp_verifications (ref, phone, email, otp_hash, purpose, attempts, verified, consumed, expires_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
-		ref, phoneKey, emptyToNull(email), otpHash, purpose, expiresAt.UTC(), now,
-	)
-	return err
+	return database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO otp_verifications (ref, phone, email, otp_hash, purpose, attempts, verified, consumed, expires_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
+			auth.NewTempRef(), phoneKey, emptyToNull(email), otpHash, purpose, expiresAt.UTC(), now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		_, err = database.AssignRefTx(ctx, tx, "otp_verifications", id, auth.RefPrefixOTP)
+		return err
+	})
 }
 
 func (r *SettingsRepository) IncrementOTPAttempts(ctx context.Context, id uint64, attempts int) error {
@@ -484,26 +512,36 @@ func (r *SettingsRepository) ListWebReviews(ctx context.Context, limit int, item
 
 func (r *SettingsRepository) CreateReview(ctx context.Context, rv domain.Review) (*domain.Review, error) {
 	now := time.Now().UTC()
-	var prodID any
-	if rv.ItemID != "" {
-		var pid uint64
-		if r.db.QueryRowContext(ctx, `SELECT id FROM products WHERE ref = ? LIMIT 1`, rv.ItemID).Scan(&pid) == nil {
-			prodID = pid
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		var prodID any
+		if rv.ItemID != "" {
+			var pid uint64
+			if tx.QueryRowContext(ctx, `SELECT id FROM products WHERE ref = ? LIMIT 1`, rv.ItemID).Scan(&pid) == nil {
+				prodID = pid
+			}
 		}
-	}
 
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO reviews (ref, product_id, product_ref, user_id, user_ref, user_name, rating, review, images, source, external_id, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		rv.ID, prodID, emptyToNull(rv.ItemID), emptyToNull(rv.UserID), rv.UserName, rv.Rating,
-		emptyToNull(rv.Review), marshalJSONOrNull(rv.Images), rv.Source, emptyToNull(rv.ExternalID),
-		rv.Status, now, now,
-	)
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO reviews (ref, product_id, product_ref, user_id, user_ref, user_name, rating, review, images, source, external_id, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), prodID, emptyToNull(rv.ItemID), emptyToNull(rv.UserID), rv.UserName, rv.Rating,
+			emptyToNull(rv.Review), marshalJSONOrNull(rv.Images), rv.Source, emptyToNull(rv.ExternalID),
+			rv.Status, now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "reviews", id, auth.RefPrefixReview)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	rv.ReviewID = rv.ID
+	rv.ID = createdRef
+	rv.ReviewID = createdRef
 	rv.CreatedAt = formatRequiredTime(now)
 	rv.UpdatedAt = formatRequiredTime(now)
 	return &rv, nil

@@ -32,11 +32,11 @@ func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
 		}
 
 		if db != nil {
-			var dbRole string
+			var dbUserRef, dbRole string
 			var permsRaw []byte
 			err := db.QueryRowContext(
 				c.Request.Context(),
-				`SELECT LOWER(u.role_ref), COALESCE(r.permissions, '[]')
+				`SELECT u.ref, LOWER(u.role_ref), COALESCE(r.permissions, '[]')
 				 FROM user_sessions s
 				 INNER JOIN users u ON u.id = s.user_id
 				 LEFT JOIN roles r ON r.id = u.role_id
@@ -44,7 +44,7 @@ func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
 				   AND u.status = 1 AND u.is_deleted = 0
 				 LIMIT 1`,
 				claims.SessionID, claims.UserID,
-			).Scan(&dbRole, &permsRaw)
+			).Scan(&dbUserRef, &dbRole, &permsRaw)
 			if err == sql.ErrNoRows {
 				response.Error(c, http.StatusUnauthorized, "Unauthorized: Session revoked or expired", nil)
 				c.Abort()
@@ -55,6 +55,7 @@ func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
 				c.Abort()
 				return
 			}
+			claims.UserRef = dbUserRef
 			claims.Role = dbRole
 			var decoded []string
 			if json.Unmarshal(permsRaw, &decoded) == nil {

@@ -533,7 +533,6 @@ func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, a
 	}
 
 	rec := domain.ExchangeRecord{
-		ID:               auth.NewRef("EXC-", 8, true),
 		OriginalOrderID:  order.OrderID,
 		StockID:          req.StockID,
 		ReturnedItems:    req.ReturnedItems,

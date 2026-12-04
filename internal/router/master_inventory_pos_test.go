@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"server/internal/auth"
@@ -43,6 +44,9 @@ func TestERPMasterCatalogCRUD(t *testing.T) {
 	var sz map[string]any
 	_ = json.Unmarshal(sCreate.Body.Bytes(), &sz)
 	szID, _ := sz["id"].(string)
+	if len(szID) != auth.StandardRefLength || !strings.HasPrefix(szID, auth.RefPrefixSize) {
+		t.Fatalf("expected 8-char %s* ref for size, got %q", auth.RefPrefixSize, szID)
+	}
 	env.t.Cleanup(func() {
 		_, _ = env.DB.Exec(`DELETE FROM sizes WHERE ref = ?`, szID)
 	})
@@ -72,6 +76,9 @@ func TestERPMasterCatalogCRUD(t *testing.T) {
 	var br map[string]any
 	_ = json.Unmarshal(bCreate.Body.Bytes(), &br)
 	brID, _ := br["id"].(string)
+	if len(brID) != auth.StandardRefLength || !strings.HasPrefix(brID, auth.RefPrefixBrand) {
+		t.Fatalf("expected 8-char %s* ref for brand, got %q", auth.RefPrefixBrand, brID)
+	}
 	env.t.Cleanup(func() {
 		_, _ = env.DB.Exec(`DELETE FROM brands WHERE ref = ?`, brID)
 	})
@@ -117,6 +124,102 @@ func TestERPInventoryAndProcurementFlows(t *testing.T) {
 	if err := env.DB.QueryRow(`SELECT quantity FROM stock_inventory WHERE ref = ?`, invRef).Scan(&updatedQty); err != nil || updatedQty != 12 {
 		t.Fatalf("expected updated inventory quantity=12, got %d (err=%v)", updatedQty, err)
 	}
+
+	// Supplier -> Purchase Order -> GRN -> Inventory Adjustment round-trips with standardized 8-char refs
+	supW := env.authedJSON(http.MethodPost, "/api/v1/erp/procurement/suppliers", map[string]any{
+		"name":   "RefTest Supplier",
+		"status": true,
+	})
+	if supW.Code != http.StatusCreated {
+		t.Fatalf("CreateSupplier failed: %d (%s)", supW.Code, supW.Body.String())
+	}
+	var supObj map[string]any
+	_ = json.Unmarshal(supW.Body.Bytes(), &supObj)
+	supID, _ := supObj["id"].(string)
+	if len(supID) != auth.StandardRefLength || !strings.HasPrefix(supID, auth.RefPrefixSupplier) {
+		t.Fatalf("expected 8-char %s* ref for supplier, got %q", auth.RefPrefixSupplier, supID)
+	}
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM suppliers WHERE ref = ?`, supID)
+	})
+
+	poW := env.authedJSON(http.MethodPost, "/api/v1/erp/procurement/purchase-orders", map[string]any{
+		"supplierId":   supID,
+		"supplierName": "RefTest Supplier",
+		"stockId":      stockRef,
+		"status":       "DRAFT",
+		"items": []map[string]any{
+			{"productId": prodRef, "productName": "Test Shoe", "variantId": "v1", "size": "42", "quantity": 5, "unitCost": 2000, "totalCost": 10000},
+		},
+	})
+	if poW.Code != http.StatusCreated {
+		t.Fatalf("CreatePO failed: %d (%s)", poW.Code, poW.Body.String())
+	}
+	var poObj map[string]any
+	_ = json.Unmarshal(poW.Body.Bytes(), &poObj)
+	poID, _ := poObj["id"].(string)
+	if len(poID) != auth.StandardRefLength || !strings.HasPrefix(poID, auth.RefPrefixPO) {
+		t.Fatalf("expected 8-char %s* ref for PO, got %q", auth.RefPrefixPO, poID)
+	}
+	if _, hasOld := poObj["poNumber"]; hasOld {
+		t.Fatalf("expected poNumber field removed from PO payload, got %v", poObj)
+	}
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM purchase_orders WHERE ref = ?`, poID)
+	})
+
+	grnW := env.authedMultipartData(http.MethodPost, "/api/v1/erp/inventory/grn", map[string]any{
+		"purchaseOrderId": poID,
+		"supplierId":      supID,
+		"supplierName":    "RefTest Supplier",
+		"receivedDate":    "2026-12-05",
+		"status":          "DRAFT",
+		"items": []map[string]any{
+			{"productId": prodRef, "productName": "Test Shoe", "variantId": "v1", "size": "42", "orderedQuantity": 5, "receivedQuantity": 5, "unitCost": 2000, "totalCost": 10000, "stockId": stockRef},
+		},
+	})
+	if grnW.Code != http.StatusCreated {
+		t.Fatalf("CreateGRN failed: %d (%s)", grnW.Code, grnW.Body.String())
+	}
+	var grnObj map[string]any
+	_ = json.Unmarshal(grnW.Body.Bytes(), &grnObj)
+	grnID, _ := grnObj["id"].(string)
+	if len(grnID) != auth.StandardRefLength || !strings.HasPrefix(grnID, auth.RefPrefixGRN) {
+		t.Fatalf("expected 8-char %s* ref for GRN, got %q", auth.RefPrefixGRN, grnID)
+	}
+	if _, hasOld := grnObj["grnNumber"]; hasOld {
+		t.Fatalf("expected grnNumber field removed from GRN payload, got %v", grnObj)
+	}
+	if _, hasOldPO := grnObj["poNumber"]; hasOldPO {
+		t.Fatalf("expected poNumber field removed from GRN payload, got %v", grnObj)
+	}
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM grns WHERE ref = ?`, grnID)
+	})
+
+	adjW := env.authedMultipartData(http.MethodPost, "/api/v1/erp/inventory/adjustments", map[string]any{
+		"type":   "add",
+		"reason": "RefTest count",
+		"status": "DRAFT",
+		"items": []map[string]any{
+			{"productId": prodRef, "productName": "Test Shoe", "variantId": "v1", "size": "42", "quantity": 1, "stockId": stockRef},
+		},
+	})
+	if adjW.Code != http.StatusCreated {
+		t.Fatalf("CreateAdjustment failed: %d (%s)", adjW.Code, adjW.Body.String())
+	}
+	var adjObj map[string]any
+	_ = json.Unmarshal(adjW.Body.Bytes(), &adjObj)
+	adjID, _ := adjObj["id"].(string)
+	if len(adjID) != auth.StandardRefLength || !strings.HasPrefix(adjID, auth.RefPrefixAdjustment) {
+		t.Fatalf("expected 8-char %s* ref for adjustment, got %q", auth.RefPrefixAdjustment, adjID)
+	}
+	if _, hasOld := adjObj["adjustmentNumber"]; hasOld {
+		t.Fatalf("expected adjustmentNumber field removed from adjustment payload, got %v", adjObj)
+	}
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM inventory_adjustments WHERE ref = ?`, adjID)
+	})
 }
 
 func TestPOSCartOrdersExchangesAndPettyCash(t *testing.T) {

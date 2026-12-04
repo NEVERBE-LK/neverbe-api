@@ -195,14 +195,19 @@ func (r *OrderRepository) AddToPOSCart(ctx context.Context, item domain.POSCartI
 		).Scan(&cartID, &curMinus)
 
 		if err == sql.ErrNoRows {
-			_, err = tx.ExecContext(
+			resCart, err := tx.ExecContext(
 				ctx,
 				`INSERT INTO pos_cart (ref, stock_id, user_id, item_ref, variant_ref, name, variant_name, thumbnail, size, discount, type, quantity, price, buying_price, is_minus_stock, created_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
-				auth.NewRef("cart-", 10, true), stockID, userID, item.ItemID, emptyToNull(item.VariantID),
+				auth.NewTempRef(), stockID, userID, item.ItemID, emptyToNull(item.VariantID),
 				emptyToNull(item.Name), emptyToNull(item.VariantName), emptyToNull(item.Thumbnail), emptyToNull(item.Size),
 				item.Discount, emptyToNull(item.Type), qty, item.Price, item.BuyingPrice, boolToTinyInt(isMinus),
 			)
+			if err != nil {
+				return err
+			}
+			cartNewID, _ := resCart.LastInsertId()
+			_, err = database.AssignRefTx(ctx, tx, "pos_cart", cartNewID, auth.RefPrefixPOSCart)
 			return err
 		}
 		if err != nil {
@@ -779,6 +784,7 @@ func (r *OrderRepository) FindExchangeByRef(ctx context.Context, ref string) (*d
 
 func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string, rec domain.ExchangeRecord, updatedOrderItems []domain.OrderItem, newOrderTotal float64) (*domain.ExchangeRecord, error) {
 	now := time.Now().UTC()
+	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var orderInternalID uint64
 		var exRefsRaw []byte
@@ -819,7 +825,7 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 			    payment_method, payment_received, refund_given, status,
 			    processed_by, processed_by_name, notes, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			rec.ID, orderInternalID, orderRef, stockInternalID, rec.StockID,
+			auth.NewTempRef(), orderInternalID, orderRef, stockInternalID, rec.StockID,
 			rec.ReturnTotal, rec.ReplacementTotal, rec.PriceDifference, rec.CreditIssued,
 			emptyToNull(rec.PaymentMethod), rec.PaymentReceived, rec.RefundGiven, rec.Status,
 			emptyToNull(rec.ProcessedBy), emptyToNull(rec.ProcessedByName), emptyToNull(rec.Notes), now, now,
@@ -828,6 +834,10 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 			return err
 		}
 		exID, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "exchanges", exID, auth.RefPrefixExchange)
+		if err != nil {
+			return err
+		}
 
 		insertItem := func(dir string, it domain.ExchangeItem) error {
 			_, err := tx.ExecContext(
@@ -869,7 +879,7 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 
 		var exRefs []string
 		unmarshalJSONSlice(exRefsRaw, &exRefs)
-		exRefs = append(exRefs, rec.ID)
+		exRefs = append(exRefs, createdRef)
 		exRefsJSON, _ := json.Marshal(exRefs)
 
 		_, err = tx.ExecContext(
@@ -882,7 +892,7 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 	if err != nil {
 		return nil, err
 	}
-	return r.FindExchangeByRef(ctx, rec.ID)
+	return r.FindExchangeByRef(ctx, createdRef)
 }
 
 // ==================== POS Petty Cash & Notification Dedup ====================
@@ -973,7 +983,6 @@ func (r *OrderRepository) ListPettyCashByStock(ctx context.Context, stockRef str
 
 func (r *OrderRepository) CreatePettyCashEntry(ctx context.Context, entry map[string]any) (map[string]any, error) {
 	now := time.Now().UTC()
-	ref := auth.NewRef("pc-", 8, false)
 	expDate := now
 	if raw, ok := entry["date"].(string); ok && raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
@@ -1005,24 +1014,33 @@ func (r *OrderRepository) CreatePettyCashEntry(ctx context.Context, entry map[st
 		status = "PENDING"
 	}
 
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO expenses (
-		    ref, expense_date, amount, attachment, category, category_ref,
-		    sub_category, sub_category_ref, expense_for, note, payment_method, payment_method_ref,
-		    bank_account_ref, bank_account_name, type, status, voucher_no, payee, stock_ref,
-		    created_by, updated_by, is_deleted, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		ref, expDate, numVal("amount"), emptyToNull(strVal("attachment")),
-		emptyToNull(strVal("category")), emptyToNull(strVal("categoryId")),
-		emptyToNull(strVal("subCategory")), emptyToNull(strVal("subCategoryId")),
-		emptyToNull(strVal("for")), emptyToNull(strVal("note")),
-		emptyToNull(strVal("paymentMethod")), emptyToNull(strVal("paymentMethodId")),
-		emptyToNull(strVal("bankAccountId")), emptyToNull(strVal("bankAccountName")),
-		expType, status, emptyToNull(strVal("voucherNo")), emptyToNull(strVal("payee")),
-		emptyToNull(strVal("stockId")), emptyToNull(strVal("createdBy")), emptyToNull(strVal("updatedBy")),
-		now, now,
-	)
+	var ref string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO expenses (
+			    ref, expense_date, amount, attachment, category, category_ref,
+			    sub_category, sub_category_ref, expense_for, note, payment_method, payment_method_ref,
+			    bank_account_ref, bank_account_name, type, status, voucher_no, payee, stock_ref,
+			    created_by, updated_by, is_deleted, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), expDate, numVal("amount"), emptyToNull(strVal("attachment")),
+			emptyToNull(strVal("category")), emptyToNull(strVal("categoryId")),
+			emptyToNull(strVal("subCategory")), emptyToNull(strVal("subCategoryId")),
+			emptyToNull(strVal("for")), emptyToNull(strVal("note")),
+			emptyToNull(strVal("paymentMethod")), emptyToNull(strVal("paymentMethodId")),
+			emptyToNull(strVal("bankAccountId")), emptyToNull(strVal("bankAccountName")),
+			expType, status, emptyToNull(strVal("voucherNo")), emptyToNull(strVal("payee")),
+			emptyToNull(strVal("stockId")), emptyToNull(strVal("createdBy")), emptyToNull(strVal("updatedBy")),
+			now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		ref, err = database.AssignRefTx(ctx, tx, "expenses", id, auth.RefPrefixExpense)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1044,11 +1062,18 @@ func (r *OrderRepository) HasSentNotification(ctx context.Context, orderRef, has
 }
 
 func (r *OrderRepository) LogSentNotification(ctx context.Context, orderRef, notifType, to, content, status, hashVal string) error {
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO notifications_sent (ref, order_ref, type, to_recipient, content, status, hash_value, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
-		auth.NewRef("ntf-", 10, true), emptyToNull(orderRef), notifType, to, emptyToNull(content), emptyToNull(status), emptyToNull(hashVal),
-	)
-	return err
+	return database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO notifications_sent (ref, order_ref, type, to_recipient, content, status, hash_value, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(3))`,
+			auth.NewTempRef(), emptyToNull(orderRef), notifType, to, emptyToNull(content), emptyToNull(status), emptyToNull(hashVal),
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		_, err = database.AssignRefTx(ctx, tx, "notifications_sent", id, auth.RefPrefixNotification)
+		return err
+	})
 }

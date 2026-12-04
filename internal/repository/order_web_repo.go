@@ -241,11 +241,14 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			var couponID uint64
 			if tx.QueryRowContext(ctx, `SELECT id FROM coupons WHERE ref = ? LIMIT 1`, o.AppliedCouponID).Scan(&couponID) == nil {
 				_, _ = tx.ExecContext(ctx, `UPDATE coupons SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3) WHERE id = ?`, couponID)
-				_, _ = tx.ExecContext(
+				if resCU, err := tx.ExecContext(
 					ctx,
 					`INSERT INTO coupon_usage (ref, coupon_id, user_ref, order_ref, discount_applied, used_at) VALUES (?, ?, ?, ?, ?, ?)`,
-					auth.NewRef("cu-", 10, true), couponID, couponTrackingUser, o.OrderID, o.CouponDiscount, now,
-				)
+					auth.NewTempRef(), couponID, couponTrackingUser, o.OrderID, o.CouponDiscount, now,
+				); err == nil {
+					cuID, _ := resCU.LastInsertId()
+					_, _ = database.AssignRefTx(ctx, tx, "coupon_usage", cuID, auth.RefPrefixCouponUsage)
+				}
 			}
 		}
 
@@ -307,7 +310,7 @@ func (r *OrderRepository) MarkDeliveryFeePrepaidTx(ctx context.Context, orderRef
 // LookupOnlineStockRef fetches `erp_settings.onlineStockId` or falls back to the first active stock ref.
 func (r *OrderRepository) LookupOnlineStockRef(ctx context.Context) string {
 	var raw []byte
-	if r.db.QueryRowContext(ctx, `SELECT value_json FROM app_settings WHERE ref = 'erp_settings' LIMIT 1`).Scan(&raw) == nil && len(raw) > 0 {
+	if r.db.QueryRowContext(ctx, `SELECT payload FROM app_settings WHERE ref = 'erp_settings' LIMIT 1`).Scan(&raw) == nil && len(raw) > 0 {
 		var m map[string]any
 		if json.Unmarshal(raw, &m) == nil {
 			if s, ok := m["onlineStockId"].(string); ok && strings.TrimSpace(s) != "" {

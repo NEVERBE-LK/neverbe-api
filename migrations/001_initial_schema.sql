@@ -339,7 +339,6 @@ CREATE TABLE IF NOT EXISTS `suppliers` (
 CREATE TABLE IF NOT EXISTS `purchase_orders` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `ref` VARCHAR(64) NOT NULL,
-  `po_number` VARCHAR(48) NOT NULL,
   `supplier_id` BIGINT UNSIGNED NULL,
   `supplier_ref` VARCHAR(64) NOT NULL,
   `supplier_name` VARCHAR(200) NULL,
@@ -362,7 +361,6 @@ CREATE TABLE IF NOT EXISTS `purchase_orders` (
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_purchase_orders_ref` (`ref`),
-  UNIQUE KEY `uq_purchase_orders_po_number` (`po_number`),
   KEY `idx_po_supplier` (`supplier_id`),
   KEY `idx_po_stock` (`stock_id`),
   CONSTRAINT `fk_po_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL,
@@ -391,10 +389,8 @@ CREATE TABLE IF NOT EXISTS `purchase_order_items` (
 CREATE TABLE IF NOT EXISTS `grns` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `ref` VARCHAR(64) NOT NULL,
-  `grn_number` VARCHAR(48) NOT NULL,
   `purchase_order_id` BIGINT UNSIGNED NULL,
   `purchase_order_ref` VARCHAR(64) NULL,
-  `po_number` VARCHAR(48) NULL,
   `supplier_ref` VARCHAR(64) NULL,
   `supplier_name` VARCHAR(200) NULL,
   `total_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -413,7 +409,6 @@ CREATE TABLE IF NOT EXISTS `grns` (
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_grns_ref` (`ref`),
-  UNIQUE KEY `uq_grns_number` (`grn_number`),
   KEY `idx_grns_po` (`purchase_order_id`),
   CONSTRAINT `fk_grns_po` FOREIGN KEY (`purchase_order_id`) REFERENCES `purchase_orders` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_grns_amount` CHECK (`total_amount` >= 0)
@@ -441,7 +436,6 @@ CREATE TABLE IF NOT EXISTS `grn_items` (
 CREATE TABLE IF NOT EXISTS `inventory_adjustments` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `ref` VARCHAR(64) NOT NULL,
-  `adjustment_number` VARCHAR(48) NOT NULL,
   `type` VARCHAR(24) NOT NULL,
   `reason` VARCHAR(255) NULL,
   `notes` TEXT NULL,
@@ -457,8 +451,7 @@ CREATE TABLE IF NOT EXISTS `inventory_adjustments` (
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_inv_adj_ref` (`ref`),
-  UNIQUE KEY `uq_inv_adj_number` (`adjustment_number`)
+  UNIQUE KEY `uq_inv_adj_ref` (`ref`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `inventory_adjustment_items` (

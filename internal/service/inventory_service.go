@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"server/internal/apperror"
-	"server/internal/auth"
 	"server/internal/domain"
 	"server/internal/repository"
 )
@@ -171,7 +169,6 @@ func (s *InventoryService) CreateSupplier(ctx context.Context, input domain.Supp
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Supplier name is required")
 	}
-	input.ID = auth.NewRef("sup-", 8, false)
 	created, err := s.repo.CreateSupplier(ctx, input)
 	if err != nil {
 		return nil, apperror.Internal("Failed to create supplier", err)
@@ -263,23 +260,11 @@ func (s *InventoryService) CreatePurchaseOrder(ctx context.Context, input domain
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	prefix := fmt.Sprintf("PO-%s", time.Now().UTC().Format("200601"))
-	seq := 1
-	if last, err := s.repo.FindLastPONumber(ctx, prefix); err == nil && last != "" {
-		parts := strings.Split(last, "-")
-		if len(parts) > 0 {
-			var lastSeq int
-			_, _ = fmt.Sscanf(parts[len(parts)-1], "%d", &lastSeq)
-			seq = lastSeq + 1
-		}
-	}
 	total := 0.0
 	for i := range input.Items {
 		input.Items[i].ReceivedQuantity = 0
 		total += input.Items[i].TotalCost
 	}
-	input.ID = auth.NewRef("po-", 8, false)
-	input.PONumber = fmt.Sprintf("%s-%04d", prefix, seq)
 	input.TotalAmount = total
 	if input.Status == "" {
 		input.Status = "DRAFT"
@@ -385,22 +370,10 @@ func (s *InventoryService) CreateGRN(ctx context.Context, input domain.GRN, acto
 	if _, err := s.GetPurchaseOrder(ctx, input.PurchaseOrderID); err != nil {
 		return nil, err
 	}
-	prefix := fmt.Sprintf("GRN-%s", time.Now().UTC().Format("200601"))
-	seq := 1
-	if last, err := s.repo.FindLastGRNNumber(ctx, prefix); err == nil && last != "" {
-		parts := strings.Split(last, "-")
-		if len(parts) > 0 {
-			var lastSeq int
-			_, _ = fmt.Sscanf(parts[len(parts)-1], "%d", &lastSeq)
-			seq = lastSeq + 1
-		}
-	}
 	total := 0.0
 	for _, it := range input.Items {
 		total += it.TotalCost
 	}
-	input.ID = auth.NewRef("grn-", 8, false)
-	input.GRNNumber = fmt.Sprintf("%s-%04d", prefix, seq)
 	input.TotalAmount = total
 	if input.Status == "" {
 		input.Status = "DRAFT"
@@ -459,18 +432,6 @@ func (s *InventoryService) CreateAdjustment(ctx context.Context, input domain.In
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	prefix := fmt.Sprintf("ADJ-%s", time.Now().UTC().Format("200601"))
-	seq := 1
-	if last, err := s.repo.FindLastAdjustmentNumber(ctx, prefix); err == nil && last != "" {
-		parts := strings.Split(last, "-")
-		if len(parts) > 0 {
-			var lastSeq int
-			_, _ = fmt.Sscanf(parts[len(parts)-1], "%d", &lastSeq)
-			seq = lastSeq + 1
-		}
-	}
-	input.ID = auth.NewRef("adj-", 8, false)
-	input.AdjustmentNumber = fmt.Sprintf("%s-%04d", prefix, seq)
 	if input.Status == "" {
 		input.Status = "DRAFT"
 	}

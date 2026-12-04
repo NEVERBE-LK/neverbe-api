@@ -104,9 +104,8 @@ func (s *MarketingService) CreateCombo(ctx context.Context, input domain.ComboPr
 	if strings.TrimSpace(input.Name) == "" || len(input.Items) == 0 {
 		return nil, apperror.BadRequest("Name and at least one item required")
 	}
-	input.ID = auth.NewRef("combo-", 10, false)
 	if file != nil && len(file.Data) > 0 {
-		key := fmt.Sprintf("combos/%s/thumbnail/thumb_%d%s", input.ID, time.Now().UTC().UnixMilli(), safeFileExt(file.Filename))
+		key := fmt.Sprintf("combos/uploads/%d_%s_thumb%s", time.Now().UTC().UnixMilli(), auth.NewRef("", 6, true), safeFileExt(file.Filename))
 		url, err := s.uploadImage(ctx, file, key)
 		if err != nil {
 			return nil, apperror.Internal("Failed to upload combo thumbnail", err)
@@ -242,7 +241,6 @@ func (s *MarketingService) CreateCoupon(ctx context.Context, input domain.Coupon
 	if strings.TrimSpace(input.Code) == "" || strings.TrimSpace(input.DiscountType) == "" {
 		return nil, apperror.BadRequest("Code and Discount Type required")
 	}
-	input.ID = auth.NewRef("cpn-", 8, false)
 	if input.Name == "" {
 		input.Name = input.Code
 	}
@@ -601,9 +599,8 @@ func (s *MarketingService) CreatePromotion(ctx context.Context, input domain.Pro
 	if strings.TrimSpace(input.Name) == "" || strings.TrimSpace(input.Type) == "" {
 		return nil, apperror.BadRequest("Name and Type are required")
 	}
-	input.ID = auth.NewRef("promo-", 10, false)
 	if file != nil && len(file.Data) > 0 {
-		key := fmt.Sprintf("promotions/%s/banner/banner_%d%s", input.ID, time.Now().UTC().UnixMilli(), safeFileExt(file.Filename))
+		key := fmt.Sprintf("promotions/uploads/%d_%s_banner%s", time.Now().UTC().UnixMilli(), auth.NewRef("", 6, true), safeFileExt(file.Filename))
 		url, err := s.uploadImage(ctx, file, key)
 		if err != nil {
 			return nil, apperror.Internal("Failed to upload promotion banner", err)

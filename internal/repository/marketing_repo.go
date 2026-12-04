@@ -233,6 +233,7 @@ func (r *MarketingRepository) CreateCombo(ctx context.Context, c domain.ComboPro
 		cType = "BUNDLE"
 	}
 
+	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(
 			ctx,
@@ -241,7 +242,7 @@ func (r *MarketingRepository) CreateCombo(ctx context.Context, c domain.ComboPro
 			    original_price, combo_price, savings, type, buy_quantity, get_quantity, get_discount,
 			    status, start_date, end_date, is_deleted, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-			c.ID, c.Name, emptyToNull(c.Description), emptyToNull(thumbURL), emptyToNull(thumbFile),
+			auth.NewTempRef(), c.Name, emptyToNull(c.Description), emptyToNull(thumbURL), emptyToNull(thumbFile),
 			c.OriginalPrice, c.ComboPrice, c.Savings, cType,
 			intPtrToAny(c.BuyQuantity), intPtrToAny(c.GetQuantity), floatPtrToAny(c.GetDiscount),
 			status, parseNullableTime(c.StartDate), parseNullableTime(c.EndDate), now, now,
@@ -250,12 +251,16 @@ func (r *MarketingRepository) CreateCombo(ctx context.Context, c domain.ComboPro
 			return err
 		}
 		comboID, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "combo_products", comboID, auth.RefPrefixCombo)
+		if err != nil {
+			return err
+		}
 		return replaceComboItemsTx(ctx, tx, uint64(comboID), c.Items)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindComboByRef(ctx, c.ID)
+	return r.FindComboByRef(ctx, createdRef)
 }
 
 func (r *MarketingRepository) UpdateCombo(ctx context.Context, ref string, c domain.ComboProduct) (*domain.ComboProduct, error) {
@@ -483,26 +488,35 @@ func (r *MarketingRepository) CreateCoupon(ctx context.Context, c domain.Coupon)
 			status = "INACTIVE"
 		}
 	}
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO coupons (
-		    ref, code, name, description, discount_type, discount_value,
-		    max_discount, min_order_amount, min_quantity,
-		    applicable_products, applicable_product_variants, applicable_categories,
-		    excluded_products, restricted_to_users, usage_limit, usage_count, per_user_limit,
-		    first_order_only, start_date, end_date, status, is_active, is_deleted, created_at, updated_at
-		) VALUES (?, UPPER(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		c.ID, strings.TrimSpace(c.Code), c.Name, emptyToNull(c.Description), c.DiscountType, c.DiscountValue,
-		floatPtrToAny(c.MaxDiscount), floatPtrToAny(c.MinOrderAmount), intPtrToAny(c.MinQuantity),
-		marshalJSONOrNull(c.ApplicableProducts), marshalJSONOrNull(c.ApplicableProductVariants), marshalJSONOrNull(c.ApplicableCategories),
-		marshalJSONOrNull(c.ExcludedProducts), marshalJSONOrNull(c.RestrictedToUsers), intPtrToAny(c.UsageLimit), intPtrToAny(c.PerUserLimit),
-		boolToTinyInt(c.FirstOrderOnly), parseNullableTime(c.StartDate), parseNullableTime(c.EndDate),
-		status, boolToTinyInt(c.IsActive), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO coupons (
+			    ref, code, name, description, discount_type, discount_value,
+			    max_discount, min_order_amount, min_quantity,
+			    applicable_products, applicable_product_variants, applicable_categories,
+			    excluded_products, restricted_to_users, usage_limit, usage_count, per_user_limit,
+			    first_order_only, start_date, end_date, status, is_active, is_deleted, created_at, updated_at
+			) VALUES (?, UPPER(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), strings.TrimSpace(c.Code), c.Name, emptyToNull(c.Description), c.DiscountType, c.DiscountValue,
+			floatPtrToAny(c.MaxDiscount), floatPtrToAny(c.MinOrderAmount), intPtrToAny(c.MinQuantity),
+			marshalJSONOrNull(c.ApplicableProducts), marshalJSONOrNull(c.ApplicableProductVariants), marshalJSONOrNull(c.ApplicableCategories),
+			marshalJSONOrNull(c.ExcludedProducts), marshalJSONOrNull(c.RestrictedToUsers), intPtrToAny(c.UsageLimit), intPtrToAny(c.PerUserLimit),
+			boolToTinyInt(c.FirstOrderOnly), parseNullableTime(c.StartDate), parseNullableTime(c.EndDate),
+			status, boolToTinyInt(c.IsActive), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "coupons", id, auth.RefPrefixCoupon)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindCouponByRef(ctx, c.ID)
+	return r.FindCouponByRef(ctx, createdRef)
 }
 
 func (r *MarketingRepository) UpdateCoupon(ctx context.Context, ref string, c domain.Coupon) (*domain.Coupon, error) {
@@ -732,27 +746,36 @@ func (r *MarketingRepository) CreatePromotion(ctx context.Context, p domain.Prom
 		actJSON = []byte("[]")
 	}
 
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO promotions (
-		    ref, name, description, type, status, start_date, end_date,
-		    banner_url, banner_title, banner_description, conditions, actions,
-		    usage_limit, usage_count, per_user_limit,
-		    applicable_products, applicable_product_variants, applicable_categories,
-		    applicable_brands, excluded_products, stackable, priority, is_active, is_deleted,
-		    created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		p.ID, p.Name, emptyToNull(p.Description), p.Type, status, parseNullableTime(p.StartDate), parseNullableTime(p.EndDate),
-		emptyToNull(p.BannerURL), emptyToNull(p.BannerTitle), emptyToNull(bannerDesc), string(condJSON), string(actJSON),
-		intPtrToAny(p.UsageLimit), intPtrToAny(p.PerUserLimit),
-		marshalJSONOrNull(p.ApplicableProducts), marshalJSONOrNull(p.ApplicableProductVariants), marshalJSONOrNull(p.ApplicableCategories),
-		marshalJSONOrNull(p.ApplicableBrands), marshalJSONOrNull(p.ExcludedProducts),
-		boolToTinyInt(p.Stackable), p.Priority, boolToTinyInt(p.IsActive), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO promotions (
+			    ref, name, description, type, status, start_date, end_date,
+			    banner_url, banner_title, banner_description, conditions, actions,
+			    usage_limit, usage_count, per_user_limit,
+			    applicable_products, applicable_product_variants, applicable_categories,
+			    applicable_brands, excluded_products, stackable, priority, is_active, is_deleted,
+			    created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), p.Name, emptyToNull(p.Description), p.Type, status, parseNullableTime(p.StartDate), parseNullableTime(p.EndDate),
+			emptyToNull(p.BannerURL), emptyToNull(p.BannerTitle), emptyToNull(bannerDesc), string(condJSON), string(actJSON),
+			intPtrToAny(p.UsageLimit), intPtrToAny(p.PerUserLimit),
+			marshalJSONOrNull(p.ApplicableProducts), marshalJSONOrNull(p.ApplicableProductVariants), marshalJSONOrNull(p.ApplicableCategories),
+			marshalJSONOrNull(p.ApplicableBrands), marshalJSONOrNull(p.ExcludedProducts),
+			boolToTinyInt(p.Stackable), p.Priority, boolToTinyInt(p.IsActive), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "promotions", id, auth.RefPrefixPromotion)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindPromotionByRef(ctx, p.ID)
+	return r.FindPromotionByRef(ctx, createdRef)
 }
 
 func (r *MarketingRepository) UpdatePromotion(ctx context.Context, ref string, p domain.Promotion) (*domain.Promotion, error) {

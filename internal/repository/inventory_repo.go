@@ -49,12 +49,17 @@ func UpsertStockDeltaTx(ctx context.Context, tx *sql.Tx, productRef, variantRef,
 	now := time.Now().UTC()
 
 	if err == sql.ErrNoRows {
-		if _, err := tx.ExecContext(
+		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO stock_inventory (ref, product_id, variant_ref, size, stock_id, quantity, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			auth.NewRef("inv-", 10, false), prodID, variantRef, size, stockID, delta, now, now,
-		); err != nil {
+			auth.NewTempRef(), prodID, variantRef, size, stockID, delta, now, now,
+		)
+		if err != nil {
+			return err
+		}
+		newInvID, _ := res.LastInsertId()
+		if _, err := database.AssignRefTx(ctx, tx, "stock_inventory", newInvID, auth.RefPrefixInventory); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -89,12 +94,17 @@ func DeductStockTx(ctx context.Context, tx *sql.Tx, productRef, variantRef, size
 	isMinus := false
 	if err == sql.ErrNoRows {
 		isMinus = true
-		if _, err := tx.ExecContext(
+		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO stock_inventory (ref, product_id, variant_ref, size, stock_id, quantity, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			auth.NewRef("inv-", 10, false), prodID, variantRef, size, stockID, -qty, now, now,
-		); err != nil {
+			auth.NewTempRef(), prodID, variantRef, size, stockID, -qty, now, now,
+		)
+		if err != nil {
+			return isMinus, err
+		}
+		newInvID, _ := res.LastInsertId()
+		if _, err := database.AssignRefTx(ctx, tx, "stock_inventory", newInvID, auth.RefPrefixInventory); err != nil {
 			return isMinus, err
 		}
 	} else if err != nil {
@@ -314,13 +324,18 @@ func (r *InventoryRepository) SetInventoryQuantity(ctx context.Context, productR
 		).Scan(&invID, &savedRef)
 		now := time.Now().UTC()
 		if err == sql.ErrNoRows {
-			savedRef = auth.NewRef("inv-", 10, false)
-			if _, err := tx.ExecContext(
+			res, err := tx.ExecContext(
 				ctx,
 				`INSERT INTO stock_inventory (ref, product_id, variant_ref, size, stock_id, quantity, created_at, updated_at)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				savedRef, prodID, variantRef, size, stockID, qty, now, now,
-			); err != nil {
+				auth.NewTempRef(), prodID, variantRef, size, stockID, qty, now, now,
+			)
+			if err != nil {
+				return err
+			}
+			newInvID, _ := res.LastInsertId()
+			savedRef, err = database.AssignRefTx(ctx, tx, "stock_inventory", newInvID, auth.RefPrefixInventory)
+			if err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -446,18 +461,27 @@ func (r *InventoryRepository) FindSupplierByRef(ctx context.Context, ref string)
 
 func (r *InventoryRepository) CreateSupplier(ctx context.Context, sup domain.Supplier) (*domain.Supplier, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO suppliers (ref, name, contact_person, email, phone, address, city, payment_terms, notes, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		sup.ID, sup.Name, emptyToNull(sup.ContactPerson), emptyToNull(sup.Email), emptyToNull(sup.Phone),
-		emptyToNull(sup.Address), emptyToNull(sup.City), emptyToNull(sup.PaymentTerms), emptyToNull(sup.Notes),
-		boolToTinyInt(sup.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO suppliers (ref, name, contact_person, email, phone, address, city, payment_terms, notes, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), sup.Name, emptyToNull(sup.ContactPerson), emptyToNull(sup.Email), emptyToNull(sup.Phone),
+			emptyToNull(sup.Address), emptyToNull(sup.City), emptyToNull(sup.PaymentTerms), emptyToNull(sup.Notes),
+			boolToTinyInt(sup.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "suppliers", id, auth.RefPrefixSupplier)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindSupplierByRef(ctx, sup.ID)
+	return r.FindSupplierByRef(ctx, createdRef)
 }
 
 func (r *InventoryRepository) UpdateSupplier(ctx context.Context, ref string, sup domain.Supplier) (*domain.Supplier, error) {
@@ -482,12 +506,6 @@ func (r *InventoryRepository) SoftDeleteSupplier(ctx context.Context, ref string
 
 // ==================== Purchase Orders ====================
 
-func (r *InventoryRepository) FindLastPONumber(ctx context.Context, prefix string) (string, error) {
-	var poNum string
-	err := r.db.QueryRowContext(ctx, `SELECT po_number FROM purchase_orders WHERE po_number LIKE ? ORDER BY po_number DESC LIMIT 1`, prefix+"%").Scan(&poNum)
-	return poNum, err
-}
-
 func (r *InventoryRepository) ListPurchaseOrders(ctx context.Context, status, supplierRef string) ([]domain.PurchaseOrder, error) {
 	clauses := []string{"1=1"}
 	args := make([]any, 0)
@@ -501,7 +519,7 @@ func (r *InventoryRepository) ListPurchaseOrders(ctx context.Context, status, su
 	}
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, po_number, supplier_ref, COALESCE(supplier_name,''), COALESCE(stock_ref,''), COALESCE(stock_name,''),
+		`SELECT id, ref, supplier_ref, COALESCE(supplier_name,''), COALESCE(stock_ref,''), COALESCE(stock_name,''),
 		        status, total_amount, COALESCE(notes,''), expected_date,
 		        COALESCE(created_by,''), COALESCE(created_by_name,''),
 		        COALESCE(approved_by,''), COALESCE(approved_by_name,''), approved_at,
@@ -524,7 +542,7 @@ func (r *InventoryRepository) ListPurchaseOrders(ctx context.Context, status, su
 		var po domain.PurchaseOrder
 		var expDate, appAt, rejAt, crAt, upAt sql.NullTime
 		if err := rows.Scan(
-			&internalID, &po.ID, &po.PONumber, &po.SupplierID, &po.SupplierName, &po.StockID, &po.StockName,
+			&internalID, &po.ID, &po.SupplierID, &po.SupplierName, &po.StockID, &po.StockName,
 			&po.Status, &po.TotalAmount, &po.Notes, &expDate,
 			&po.CreatedBy, &po.CreatedByName,
 			&po.ApprovedBy, &po.ApprovedByName, &appAt,
@@ -583,7 +601,7 @@ func (r *InventoryRepository) FindPurchaseOrderByRef(ctx context.Context, ref st
 func (r *InventoryRepository) ListPurchaseOrdersByWhere(ctx context.Context, where string, args ...any) ([]domain.PurchaseOrder, error) {
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, po_number, supplier_ref, COALESCE(supplier_name,''), COALESCE(stock_ref,''), COALESCE(stock_name,''),
+		`SELECT id, ref, supplier_ref, COALESCE(supplier_name,''), COALESCE(stock_ref,''), COALESCE(stock_name,''),
 		        status, total_amount, COALESCE(notes,''), expected_date,
 		        COALESCE(created_by,''), COALESCE(created_by_name,''),
 		        COALESCE(approved_by,''), COALESCE(approved_by_name,''), approved_at,
@@ -603,7 +621,7 @@ func (r *InventoryRepository) ListPurchaseOrdersByWhere(ctx context.Context, whe
 		var po domain.PurchaseOrder
 		var expDate, appAt, rejAt, crAt, upAt sql.NullTime
 		if err := rows.Scan(
-			&poID, &po.ID, &po.PONumber, &po.SupplierID, &po.SupplierName, &po.StockID, &po.StockName,
+			&poID, &po.ID, &po.SupplierID, &po.SupplierName, &po.StockID, &po.StockName,
 			&po.Status, &po.TotalAmount, &po.Notes, &expDate,
 			&po.CreatedBy, &po.CreatedByName,
 			&po.ApprovedBy, &po.ApprovedByName, &appAt,
@@ -647,6 +665,7 @@ func (r *InventoryRepository) ListPurchaseOrdersByWhere(ctx context.Context, whe
 
 func (r *InventoryRepository) CreatePurchaseOrder(ctx context.Context, po domain.PurchaseOrder) (*domain.PurchaseOrder, error) {
 	now := time.Now().UTC()
+	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var supID, stockID any
 		var sid uint64
@@ -663,22 +682,26 @@ func (r *InventoryRepository) CreatePurchaseOrder(ctx context.Context, po domain
 		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO purchase_orders (
-			    ref, po_number, supplier_id, supplier_ref, supplier_name, stock_id, stock_ref, stock_name,
+			    ref, supplier_id, supplier_ref, supplier_name, stock_id, stock_ref, stock_name,
 			    status, total_amount, notes, expected_date, created_by, created_by_name, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			po.ID, po.PONumber, supID, po.SupplierID, emptyToNull(po.SupplierName), stockID, emptyToNull(po.StockID), emptyToNull(po.StockName),
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			auth.NewTempRef(), supID, po.SupplierID, emptyToNull(po.SupplierName), stockID, emptyToNull(po.StockID), emptyToNull(po.StockName),
 			po.Status, po.TotalAmount, emptyToNull(po.Notes), emptyToNull(po.ExpectedDate), emptyToNull(po.CreatedBy), emptyToNull(po.CreatedByName), now, now,
 		)
 		if err != nil {
 			return err
 		}
 		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "purchase_orders", id, auth.RefPrefixPO)
+		if err != nil {
+			return err
+		}
 		return replacePOItemsTx(ctx, tx, uint64(id), po.Items)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindPurchaseOrderByRef(ctx, po.ID)
+	return r.FindPurchaseOrderByRef(ctx, createdRef)
 }
 
 func (r *InventoryRepository) UpdatePurchaseOrder(ctx context.Context, ref string, po domain.PurchaseOrder, actorRef, actorName string) (*domain.PurchaseOrder, error) {
@@ -744,12 +767,6 @@ func replacePOItemsTx(ctx context.Context, tx *sql.Tx, poID uint64, items []doma
 
 // ==================== GRNs ====================
 
-func (r *InventoryRepository) FindLastGRNNumber(ctx context.Context, prefix string) (string, error) {
-	var num string
-	err := r.db.QueryRowContext(ctx, `SELECT grn_number FROM grns WHERE grn_number LIKE ? ORDER BY grn_number DESC LIMIT 1`, prefix+"%").Scan(&num)
-	return num, err
-}
-
 func (r *InventoryRepository) ListGRNs(ctx context.Context, poRef, status string) ([]domain.GRN, error) {
 	clauses := []string{"1=1"}
 	args := make([]any, 0)
@@ -763,7 +780,7 @@ func (r *InventoryRepository) ListGRNs(ctx context.Context, poRef, status string
 	}
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, grn_number, COALESCE(purchase_order_ref,''), COALESCE(po_number,''),
+		`SELECT id, ref, COALESCE(purchase_order_ref,''),
 		        COALESCE(supplier_ref,''), COALESCE(supplier_name,''), total_amount, COALESCE(notes,''),
 		        COALESCE(received_by,''), received_date, inventory_updated, status,
 		        COALESCE(approved_by,''), COALESCE(approved_by_name,''), approved_at,
@@ -786,7 +803,7 @@ func (r *InventoryRepository) ListGRNs(ctx context.Context, poRef, status string
 		var g domain.GRN
 		var recDate, appAt, rejAt, crAt, upAt sql.NullTime
 		if err := rows.Scan(
-			&internalID, &g.ID, &g.GRNNumber, &g.PurchaseOrderID, &g.PONumber,
+			&internalID, &g.ID, &g.PurchaseOrderID,
 			&g.SupplierID, &g.SupplierName, &g.TotalAmount, &g.Notes,
 			&g.ReceivedBy, &recDate, &g.InventoryUpdated, &g.Status,
 			&g.ApprovedBy, &g.ApprovedByName, &appAt,
@@ -845,7 +862,7 @@ func (r *InventoryRepository) FindGRNByRef(ctx context.Context, ref string) (*do
 func (r *InventoryRepository) ListGRNByWhere(ctx context.Context, where string, args ...any) ([]domain.GRN, error) {
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, grn_number, COALESCE(purchase_order_ref,''), COALESCE(po_number,''),
+		`SELECT id, ref, COALESCE(purchase_order_ref,''),
 		        COALESCE(supplier_ref,''), COALESCE(supplier_name,''), total_amount, COALESCE(notes,''),
 		        COALESCE(received_by,''), received_date, inventory_updated, status,
 		        COALESCE(approved_by,''), COALESCE(approved_by_name,''), approved_at,
@@ -865,7 +882,7 @@ func (r *InventoryRepository) ListGRNByWhere(ctx context.Context, where string, 
 		var g domain.GRN
 		var recDate, appAt, rejAt, crAt, upAt sql.NullTime
 		if err := rows.Scan(
-			&grnID, &g.ID, &g.GRNNumber, &g.PurchaseOrderID, &g.PONumber,
+			&grnID, &g.ID, &g.PurchaseOrderID,
 			&g.SupplierID, &g.SupplierName, &g.TotalAmount, &g.Notes,
 			&g.ReceivedBy, &recDate, &g.InventoryUpdated, &g.Status,
 			&g.ApprovedBy, &g.ApprovedByName, &appAt,
@@ -909,6 +926,7 @@ func (r *InventoryRepository) ListGRNByWhere(ctx context.Context, where string, 
 
 func (r *InventoryRepository) CreateGRN(ctx context.Context, g domain.GRN, approveNow bool, actorRef, actorName string) (*domain.GRN, error) {
 	now := time.Now().UTC()
+	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var poID any
 		var pid uint64
@@ -918,11 +936,11 @@ func (r *InventoryRepository) CreateGRN(ctx context.Context, g domain.GRN, appro
 		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO grns (
-			    ref, grn_number, purchase_order_id, purchase_order_ref, po_number,
+			    ref, purchase_order_id, purchase_order_ref,
 			    supplier_ref, supplier_name, total_amount, notes, received_by, received_date,
 			    inventory_updated, status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-			g.ID, g.GRNNumber, poID, emptyToNull(g.PurchaseOrderID), emptyToNull(g.PONumber),
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+			auth.NewTempRef(), poID, emptyToNull(g.PurchaseOrderID),
 			emptyToNull(g.SupplierID), emptyToNull(g.SupplierName), g.TotalAmount, emptyToNull(g.Notes),
 			emptyToNull(g.ReceivedBy), emptyToNull(g.ReceivedDate), g.Status, now, now,
 		)
@@ -930,6 +948,10 @@ func (r *InventoryRepository) CreateGRN(ctx context.Context, g domain.GRN, appro
 			return err
 		}
 		grnInternalID, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "grns", grnInternalID, auth.RefPrefixGRN)
+		if err != nil {
+			return err
+		}
 		for _, it := range g.Items {
 			if _, err := tx.ExecContext(
 				ctx,
@@ -950,7 +972,7 @@ func (r *InventoryRepository) CreateGRN(ctx context.Context, g domain.GRN, appro
 	if err != nil {
 		return nil, err
 	}
-	return r.FindGRNByRef(ctx, g.ID)
+	return r.FindGRNByRef(ctx, createdRef)
 }
 
 func (r *InventoryRepository) UpdateGRNStatus(ctx context.Context, ref, status, actorRef, actorName string) (*domain.GRN, error) {
@@ -1045,12 +1067,6 @@ func applyGRNApprovalTx(ctx context.Context, tx *sql.Tx, grnID, poID uint64, ite
 
 // ==================== Inventory Adjustments ====================
 
-func (r *InventoryRepository) FindLastAdjustmentNumber(ctx context.Context, prefix string) (string, error) {
-	var num string
-	err := r.db.QueryRowContext(ctx, `SELECT adjustment_number FROM inventory_adjustments WHERE adjustment_number LIKE ? ORDER BY adjustment_number DESC LIMIT 1`, prefix+"%").Scan(&num)
-	return num, err
-}
-
 func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size int, search, adjType, status string) ([]domain.InventoryAdjustment, int, error) {
 	clauses := []string{"1=1"}
 	args := make([]any, 0)
@@ -1064,7 +1080,7 @@ func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size in
 	}
 	if strings.TrimSpace(search) != "" {
 		like := "%" + strings.ToLower(strings.TrimSpace(search)) + "%"
-		clauses = append(clauses, "(LOWER(adjustment_number) LIKE ? OR LOWER(COALESCE(reason,'')) LIKE ?)")
+		clauses = append(clauses, "(LOWER(ref) LIKE ? OR LOWER(COALESCE(reason,'')) LIKE ?)")
 		args = append(args, like, like)
 	}
 	where := " WHERE " + strings.Join(clauses, " AND ")
@@ -1078,7 +1094,7 @@ func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size in
 	queryArgs := append(args, size, offset)
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, adjustment_number, type, COALESCE(reason,''), COALESCE(notes,''),
+		`SELECT id, ref, type, COALESCE(reason,''), COALESCE(notes,''),
 		        COALESCE(adjusted_by,''), COALESCE(adjusted_by_name,''),
 		        COALESCE(approved_by,''), COALESCE(approved_by_name,''), approved_at,
 		        COALESCE(rejected_by,''), COALESCE(rejected_by_name,''), rejected_at,
@@ -1099,7 +1115,7 @@ func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size in
 		var a domain.InventoryAdjustment
 		var appAt, rejAt, crAt, upAt sql.NullTime
 		if err := rows.Scan(
-			&internalID, &a.ID, &a.AdjustmentNumber, &a.Type, &a.Reason, &a.Notes,
+			&internalID, &a.ID, &a.Type, &a.Reason, &a.Notes,
 			&a.AdjustedBy, &a.AdjustedByName,
 			&a.ApprovedBy, &a.ApprovedByName, &appAt,
 			&a.RejectedBy, &a.RejectedByName, &rejAt,
@@ -1154,7 +1170,7 @@ func (r *InventoryRepository) FindAdjustmentByRef(ctx context.Context, ref strin
 func (r *InventoryRepository) ListAdjustmentByWhere(ctx context.Context, where string, args ...any) ([]domain.InventoryAdjustment, int, error) {
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, adjustment_number, type, COALESCE(reason,''), COALESCE(notes,''),
+		`SELECT id, ref, type, COALESCE(reason,''), COALESCE(notes,''),
 		        COALESCE(adjusted_by,''), COALESCE(adjusted_by_name,''),
 		        COALESCE(approved_by,''), COALESCE(approved_by_name,''), approved_at,
 		        COALESCE(rejected_by,''), COALESCE(rejected_by_name,''), rejected_at,
@@ -1172,7 +1188,7 @@ func (r *InventoryRepository) ListAdjustmentByWhere(ctx context.Context, where s
 		var a domain.InventoryAdjustment
 		var appAt, rejAt, crAt, upAt sql.NullTime
 		if err := rows.Scan(
-			&adjID, &a.ID, &a.AdjustmentNumber, &a.Type, &a.Reason, &a.Notes,
+			&adjID, &a.ID, &a.Type, &a.Reason, &a.Notes,
 			&a.AdjustedBy, &a.AdjustedByName,
 			&a.ApprovedBy, &a.ApprovedByName, &appAt,
 			&a.RejectedBy, &a.RejectedByName, &rejAt,
@@ -1211,18 +1227,23 @@ func (r *InventoryRepository) ListAdjustmentByWhere(ctx context.Context, where s
 
 func (r *InventoryRepository) CreateAdjustment(ctx context.Context, a domain.InventoryAdjustment) (*domain.InventoryAdjustment, error) {
 	now := time.Now().UTC()
+	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO inventory_adjustments (ref, adjustment_number, type, reason, notes, adjusted_by, adjusted_by_name, status, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			a.ID, a.AdjustmentNumber, a.Type, emptyToNull(a.Reason), emptyToNull(a.Notes),
+			`INSERT INTO inventory_adjustments (ref, type, reason, notes, adjusted_by, adjusted_by_name, status, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			auth.NewTempRef(), a.Type, emptyToNull(a.Reason), emptyToNull(a.Notes),
 			emptyToNull(a.AdjustedBy), emptyToNull(a.AdjustedByName), a.Status, now, now,
 		)
 		if err != nil {
 			return err
 		}
 		adjID, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "inventory_adjustments", adjID, auth.RefPrefixAdjustment)
+		if err != nil {
+			return err
+		}
 		for _, it := range a.Items {
 			if _, err := tx.ExecContext(
 				ctx,
@@ -1243,7 +1264,7 @@ func (r *InventoryRepository) CreateAdjustment(ctx context.Context, a domain.Inv
 	if err != nil {
 		return nil, err
 	}
-	return r.FindAdjustmentByRef(ctx, a.ID)
+	return r.FindAdjustmentByRef(ctx, createdRef)
 }
 
 func (r *InventoryRepository) UpdateAdjustmentStatus(ctx context.Context, ref, status, actorRef, actorName string) error {

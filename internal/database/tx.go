@@ -4,7 +4,60 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+
+	"server/internal/auth"
 )
+
+var allowedRefTables = map[string]bool{
+	"bank_accounts":         true,
+	"brands":                true,
+	"categories":            true,
+	"combo_products":        true,
+	"coupon_usage":          true,
+	"coupons":               true,
+	"erp_notifications":     true,
+	"exchanges":             true,
+	"expense_categories":    true,
+	"expenses":              true,
+	"grns":                  true,
+	"inventory_adjustments": true,
+	"notifications_sent":    true,
+	"otp_verifications":     true,
+	"payment_methods":       true,
+	"payment_records":       true,
+	"pos_cart":              true,
+	"product_variants":      true,
+	"products":              true,
+	"promotions":            true,
+	"purchase_orders":       true,
+	"reviews":               true,
+	"roles":                 true,
+	"shipping_rules":        true,
+	"sizes":                 true,
+	"sliders":               true,
+	"spammers":              true,
+	"stock_inventory":       true,
+	"stocks":                true,
+	"supplier_invoices":     true,
+	"suppliers":             true,
+	"users":                 true,
+}
+
+// AssignRefTx updates an inserted row's ref using its database AUTO_INCREMENT id
+// inside the active transaction so generated refs are strictly collision-free.
+func AssignRefTx(ctx context.Context, tx *sql.Tx, table string, id int64, prefix string) (string, error) {
+	if !allowedRefTables[table] {
+		return "", fmt.Errorf("assign ref: unsupported table %q", table)
+	}
+	if id <= 0 {
+		return "", fmt.Errorf("assign ref: invalid id %d for table %s", id, table)
+	}
+	ref := auth.FormatRef(prefix, uint64(id))
+	if _, err := tx.ExecContext(ctx, "UPDATE "+table+" SET ref = ? WHERE id = ?", ref, id); err != nil {
+		return "", fmt.Errorf("assign ref on %s: %w", table, err)
+	}
+	return ref, nil
+}
 
 // Querier abstracts *sql.DB and *sql.Tx so repositories can compose across transactions.
 type Querier interface {

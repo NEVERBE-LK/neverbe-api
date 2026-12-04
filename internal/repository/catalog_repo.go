@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"server/internal/auth"
 	"server/internal/database"
 	"server/internal/domain"
 )
@@ -125,16 +126,28 @@ func (r *CatalogRepository) FindBrandByRef(ctx context.Context, ref string) (*do
 
 func (r *CatalogRepository) CreateBrand(ctx context.Context, b domain.Brand) (*domain.Brand, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO brands (ref, name, description, logo_url, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-		b.ID, b.Name, emptyToNull(b.Description), emptyToNull(b.LogoURL), boolToTinyInt(b.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO brands (ref, name, description, logo_url, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), b.Name, emptyToNull(b.Description), emptyToNull(b.LogoURL), boolToTinyInt(b.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		createdRef, err = database.AssignRefTx(ctx, tx, "brands", id, auth.RefPrefixBrand)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindBrandByRef(ctx, b.ID)
+	return r.FindBrandByRef(ctx, createdRef)
 }
 
 func (r *CatalogRepository) UpdateBrand(ctx context.Context, ref string, b domain.Brand) (*domain.Brand, error) {
@@ -286,16 +299,28 @@ func (r *CatalogRepository) FindCategoryByRef(ctx context.Context, ref string) (
 
 func (r *CatalogRepository) CreateCategory(ctx context.Context, c domain.Category) (*domain.Category, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO categories (ref, name, description, image_url, is_featured, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		c.ID, c.Name, emptyToNull(c.Description), emptyToNull(c.ImageURL), boolToTinyInt(c.IsFeatured), boolToTinyInt(c.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO categories (ref, name, description, image_url, is_featured, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), c.Name, emptyToNull(c.Description), emptyToNull(c.ImageURL), boolToTinyInt(c.IsFeatured), boolToTinyInt(c.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		createdRef, err = database.AssignRefTx(ctx, tx, "categories", id, auth.RefPrefixCategory)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindCategoryByRef(ctx, c.ID)
+	return r.FindCategoryByRef(ctx, createdRef)
 }
 
 func (r *CatalogRepository) UpdateCategory(ctx context.Context, ref string, c domain.Category) (*domain.Category, error) {
@@ -390,16 +415,28 @@ func (r *CatalogRepository) FindSizeByRef(ctx context.Context, ref string) (*dom
 
 func (r *CatalogRepository) CreateSize(ctx context.Context, s domain.Size) (*domain.Size, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO sizes (ref, name, name_lower, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, 0, ?, ?)`,
-		s.ID, s.Name, strings.ToLower(s.Name), boolToTinyInt(s.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO sizes (ref, name, name_lower, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), s.Name, strings.ToLower(s.Name), boolToTinyInt(s.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		createdRef, err = database.AssignRefTx(ctx, tx, "sizes", id, auth.RefPrefixSize)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindSizeByRef(ctx, s.ID)
+	return r.FindSizeByRef(ctx, createdRef)
 }
 
 func (r *CatalogRepository) UpdateSize(ctx context.Context, ref string, s domain.Size) (*domain.Size, error) {
@@ -498,16 +535,28 @@ func (r *CatalogRepository) FindStockByRef(ctx context.Context, ref string) (*do
 
 func (r *CatalogRepository) CreateStock(ctx context.Context, st domain.Stock) (*domain.Stock, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO stocks (ref, name, address, tags, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-		st.ID, st.Name, emptyToNull(st.Address), marshalJSONOrNull(st.Tags), boolToTinyInt(st.Status), now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO stocks (ref, name, address, tags, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), st.Name, emptyToNull(st.Address), marshalJSONOrNull(st.Tags), boolToTinyInt(st.Status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		createdRef, err = database.AssignRefTx(ctx, tx, "stocks", id, auth.RefPrefixStock)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindStockByRef(ctx, st.ID)
+	return r.FindStockByRef(ctx, createdRef)
 }
 
 func (r *CatalogRepository) UpdateStock(ctx context.Context, ref string, st domain.Stock) (*domain.Stock, error) {
@@ -665,6 +714,7 @@ func (r *CatalogRepository) CreateProduct(ctx context.Context, p domain.Product)
 		buying = *p.BuyingPrice
 	}
 
+	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(
 			ctx,
@@ -676,7 +726,7 @@ func (r *CatalogRepository) CreateProduct(ctx context.Context, p domain.Product)
 			    fit, material, available_sizes, total_stock, in_stock,
 			    created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.ID, p.Name, strings.ToLower(p.Name), emptyToNull(p.Category), emptyToNull(p.Brand), emptyToNull(p.Description),
+			auth.NewTempRef(), p.Name, strings.ToLower(p.Name), emptyToNull(p.Category), emptyToNull(p.Brand), emptyToNull(p.Description),
 			emptyToNull(p.Thumbnail.URL), emptyToNull(p.Thumbnail.File), p.Thumbnail.Order,
 			p.Weight, buying, p.SellingPrice, p.MarketPrice, p.Discount,
 			boolToTinyInt(p.Listing), boolToTinyInt(p.Status),
@@ -697,12 +747,16 @@ func (r *CatalogRepository) CreateProduct(ctx context.Context, p domain.Product)
 		if err != nil {
 			return err
 		}
+		createdRef, err = database.AssignRefTx(ctx, tx, "products", prodID, auth.RefPrefixProduct)
+		if err != nil {
+			return err
+		}
 		return syncVariantsTx(ctx, tx, uint64(prodID), p.Variants)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return r.FindProductByRef(ctx, p.ID, false, false)
+	return r.FindProductByRef(ctx, createdRef, false, false)
 }
 
 func (r *CatalogRepository) UpdateProduct(ctx context.Context, ref string, p domain.Product) (*domain.Product, error) {
@@ -978,12 +1032,18 @@ func syncVariantsTx(ctx context.Context, tx *sql.Tx, productID uint64, variants 
 				ctx,
 				`INSERT INTO product_variants (ref, product_id, variant_name, sizes, status, is_deleted)
 				 VALUES (?, ?, ?, ?, ?, 0)`,
-				vRef, productID, v.VariantName, marshalJSONRequired(v.Sizes, "[]"), boolToTinyInt(v.Status),
+				auth.NewTempRef(), productID, v.VariantName, marshalJSONRequired(v.Sizes, "[]"), boolToTinyInt(v.Status),
 			)
 			if err != nil {
 				return err
 			}
-			lastID, _ := res.LastInsertId()
+			lastID, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			if _, err := database.AssignRefTx(ctx, tx, "product_variants", lastID, auth.RefPrefixVariant); err != nil {
+				return err
+			}
 			variantID = uint64(lastID)
 		}
 

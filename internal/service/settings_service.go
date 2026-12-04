@@ -205,7 +205,6 @@ func (s *SettingsService) AddBanner(ctx context.Context, pathPrefix string, file
 	}
 
 	created, err := s.repo.CreateSlider(ctx, domain.Slider{
-		ID:       auth.NewRef("sld-", 8, false),
 		FileName: file.Filename,
 		URL:      url,
 	})
@@ -263,11 +262,11 @@ func (s *SettingsService) CreateShippingRule(ctx context.Context, sr domain.Ship
 	if sr.MaxWeight < sr.MinWeight {
 		return "", apperror.BadRequest("maxWeight must be >= minWeight")
 	}
-	sr.ID = auth.NewRef("sr-", 8, false)
-	if err := s.repo.CreateShippingRule(ctx, sr); err != nil {
+	createdRef, err := s.repo.CreateShippingRule(ctx, sr)
+	if err != nil {
 		return "", apperror.Internal("Failed to create shipping rule", err)
 	}
-	return sr.ID, nil
+	return createdRef, nil
 }
 
 func (s *SettingsService) UpdateShippingRule(ctx context.Context, ref string, patch map[string]any) error {
@@ -502,7 +501,6 @@ func (s *SettingsService) CreateWebReview(ctx context.Context, input domain.Revi
 		return nil, apperror.BadRequest("Review text is required")
 	}
 
-	ref := auth.NewRef("rev-", 10, true)
 	ownerTag := input.UserID
 	if ownerTag == "" {
 		ownerTag = "guest"
@@ -526,7 +524,6 @@ func (s *SettingsService) CreateWebReview(ctx context.Context, input domain.Revi
 	}
 
 	rv, err := s.repo.CreateReview(ctx, domain.Review{
-		ID:       ref,
 		ItemID:   strings.TrimSpace(input.ItemID),
 		UserID:   strings.TrimSpace(input.UserID),
 		UserName: strings.TrimSpace(input.UserName),

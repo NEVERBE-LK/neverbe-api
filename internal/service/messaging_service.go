@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"server/internal/apperror"
-	"server/internal/auth"
 	"server/internal/config"
 	"server/internal/domain"
 	"server/internal/repository"
@@ -235,8 +234,7 @@ func (m *MessagingService) IssueOTP(ctx context.Context, phoneKey, email, purpos
 	}
 
 	code := GenerateNumericOTP()
-	ref := auth.NewRef("otp-", 10, true)
-	if err := m.settingsRepo.CreateOTP(ctx, ref, phoneKey, email, HashOTP(code), purpose, now.Add(ttl)); err != nil {
+	if err := m.settingsRepo.CreateOTP(ctx, "", phoneKey, email, HashOTP(code), purpose, now.Add(ttl)); err != nil {
 		return "", apperror.Internal("Failed to store OTP", err)
 	}
 	return code, nil

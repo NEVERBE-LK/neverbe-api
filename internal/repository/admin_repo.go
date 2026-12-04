@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"server/internal/auth"
 	"server/internal/database"
 	"server/internal/domain"
 )
@@ -111,20 +112,29 @@ func (r *AdminRepository) FindUserByRefOrEmail(ctx context.Context, refOrEmail s
 	return &u, nil
 }
 
-func (r *AdminRepository) CreateUser(ctx context.Context, ref, username, email, phone, photoURL, roleRef, passwordHash string, status bool) (string, error) {
+func (r *AdminRepository) CreateUser(ctx context.Context, _ string, username, email, phone, photoURL, roleRef, passwordHash string, status bool) (string, error) {
 	now := time.Now().UTC()
-	var roleID uint64
-	if err := r.db.QueryRowContext(ctx, `SELECT id FROM roles WHERE LOWER(ref) = LOWER(?) LIMIT 1`, roleRef).Scan(&roleID); err != nil {
-		return "", err
-	}
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		var roleID uint64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM roles WHERE LOWER(ref) = LOWER(?) LIMIT 1`, roleRef).Scan(&roleID); err != nil {
+			return err
+		}
 
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO users (ref, username, email, phone_number, role_id, role_ref, password_hash, photo_url, auth_provider, email_verified, status, is_deleted, created_at, updated_at)
-		 VALUES (?, ?, LOWER(?), ?, ?, LOWER(?), ?, ?, 'password', 1, ?, 0, ?, ?)`,
-		ref, username, email, emptyToNull(phone), roleID, roleRef, emptyToNull(passwordHash), emptyToNull(photoURL), boolToTinyInt(status), now, now,
-	)
-	return ref, err
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO users (ref, username, email, phone_number, role_id, role_ref, password_hash, photo_url, auth_provider, email_verified, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, LOWER(?), ?, ?, LOWER(?), ?, ?, 'password', 1, ?, 0, ?, ?)`,
+			auth.NewTempRef(), username, email, emptyToNull(phone), roleID, roleRef, emptyToNull(passwordHash), emptyToNull(photoURL), boolToTinyInt(status), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "users", id, auth.RefPrefixUser)
+		return err
+	})
+	return createdRef, err
 }
 
 func (r *AdminRepository) UpdateUser(ctx context.Context, ref string, username, email, phone, photoURL, roleRef string, roleID *uint64, passwordHash string, status *bool) error {
@@ -299,16 +309,26 @@ func (r *AdminRepository) ListSpammers(ctx context.Context) ([]domain.SpammerRec
 
 func (r *AdminRepository) CreateSpammer(ctx context.Context, s domain.SpammerRecord) (*domain.SpammerRecord, error) {
 	now := time.Now().UTC()
-	_, err := r.db.ExecContext(
-		ctx,
-		`INSERT INTO spammers (ref, name, phone, email, address, city, reason, severity, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		s.ID, emptyToNull(s.Name), emptyToNull(s.Phone), emptyToNull(s.Email), emptyToNull(s.Address),
-		emptyToNull(s.City), emptyToNull(s.Reason), s.Severity, now, now,
-	)
+	var createdRef string
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO spammers (ref, name, phone, email, address, city, reason, severity, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			auth.NewTempRef(), emptyToNull(s.Name), emptyToNull(s.Phone), emptyToNull(s.Email), emptyToNull(s.Address),
+			emptyToNull(s.City), emptyToNull(s.Reason), s.Severity, now, now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		createdRef, err = database.AssignRefTx(ctx, tx, "spammers", id, auth.RefPrefixSpammer)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	s.ID = createdRef
 	s.CreatedAt = formatRequiredTime(now)
 	s.UpdatedAt = formatRequiredTime(now)
 	return &s, nil
