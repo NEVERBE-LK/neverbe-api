@@ -166,15 +166,13 @@ func TestStatefulJWTLifecycle(t *testing.T) {
 func TestERPAdminUsersRolesSpammersAndSettings(t *testing.T) {
 	env := newTestEnv(t)
 
-	// 1. Read endpoints (users, roles, spammers, settings, templates, notifications)
+	// 1. Read endpoints (users, roles, spammers, settings, notifications)
 	for _, ep := range []string{
 		"/api/v1/erp/users?page=1&size=10",
 		"/api/v1/erp/users/roles",
 		"/api/v1/erp/spammers?page=1&size=10",
 		"/api/v1/erp/settings/erp",
 		"/api/v1/erp/settings/tax",
-		"/api/v1/erp/settings/email-templates",
-		"/api/v1/erp/settings/sms-templates",
 		"/api/v1/erp/settings/ecom-web/banners",
 		"/api/v1/erp/settings/ecom-web/navigation",
 		"/api/v1/erp/notifications",

@@ -10,7 +10,7 @@ import (
 	"server/internal/service"
 )
 
-// ERPSettingsHandler exposes ERP Settings, Tax, Website Banners/Navigation, Shipping Rules, and Templates endpoints.
+// ERPSettingsHandler exposes ERP Settings, Tax, Website Banners/Navigation, and Shipping Rules endpoints.
 type ERPSettingsHandler struct {
 	svc *service.SettingsService
 }
@@ -116,53 +116,6 @@ func (h *ERPSettingsHandler) SaveNavigation(c *gin.Context) {
 		return
 	}
 	if err := h.svc.SaveNavigationConfig(c.Request.Context(), cfg); err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	response.JSON(c, http.StatusOK, gin.H{"success": true})
-}
-
-func (h *ERPSettingsHandler) ListEmailTemplates(c *gin.Context) {
-	list, err := h.svc.ListEmailTemplates(c.Request.Context())
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	response.JSON(c, http.StatusOK, gin.H{"data": list})
-}
-
-func (h *ERPSettingsHandler) UpdateEmailTemplate(c *gin.Context) {
-	var body struct {
-		Subject string `json:"subject"`
-		HTML    string `json:"html"`
-	}
-	if err := httputil.BindPayload(c, &body); err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	if err := h.svc.UpdateEmailTemplate(c.Request.Context(), c.Param("id"), body.Subject, body.HTML); err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	response.JSON(c, http.StatusOK, gin.H{"success": true})
-}
-
-func (h *ERPSettingsHandler) ListSMSTemplates(c *gin.Context) {
-	list, err := h.svc.ListSMSTemplates(c.Request.Context())
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	response.JSON(c, http.StatusOK, gin.H{"data": list})
-}
-
-func (h *ERPSettingsHandler) UpdateSMSTemplate(c *gin.Context) {
-	var body domain.SMSTemplate
-	if err := httputil.BindPayload(c, &body); err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	if err := h.svc.UpdateSMSTemplate(c.Request.Context(), c.Param("id"), body); err != nil {
 		response.HandleError(c, err)
 		return
 	}

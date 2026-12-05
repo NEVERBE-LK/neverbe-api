@@ -166,18 +166,7 @@ func (s *AdminService) RequestPasswordReset(ctx context.Context, email, phoneNum
 		return err
 	}
 
-	if s.settingsRepo != nil {
-		if _, err := s.settingsRepo.GetMailTemplate(ctx, "password_reset_otp"); errors.Is(err, sql.ErrNoRows) {
-			_ = s.settingsRepo.UpsertMailTemplate(
-				ctx,
-				"password_reset_otp",
-				"NEVERBE: Password Recovery Verification Code",
-				`<div style="font-family:sans-serif;padding:24px;"><h2>Security Verification</h2><p>Your password reset verification code is:</p><h1 style="letter-spacing:6px;">{{otp}}</h1><p>Valid for 5 minutes.</p></div>`,
-			)
-		}
-	}
-
-	if err := s.msg.SendTemplateEmail(ctx, []string{user.Email}, "password_reset_otp", map[string]string{"otp": code}); err != nil {
+	if err := s.msg.SendPasswordResetOTPEmail(ctx, user.Email, code); err != nil {
 		return apperror.Internal("Failed to send OTP to email. Please try again later.", err)
 	}
 	return nil
@@ -208,13 +197,7 @@ func (s *AdminService) VerifyPasswordResetEmail(ctx context.Context, email, otp 
 		return err
 	}
 
-	text := fmt.Sprintf("Neverbe: Your password reset verification code is %s. Valid for 5 minutes.", phoneOTP)
-	if s.settingsRepo != nil {
-		if tpl, tplErr := s.settingsRepo.GetSMSTemplate(ctx, "PASSWORD_RESET_OTP"); tplErr == nil && tpl.EN != "" {
-			text = RenderTemplate(tpl.EN, map[string]string{"otp": phoneOTP})
-		}
-	}
-	_ = s.msg.SendSMS(ctx, user.PhoneNumber, text)
+	_ = s.msg.SendPasswordResetOTPSMS(ctx, user.PhoneNumber, phoneOTP)
 	return nil
 }
 

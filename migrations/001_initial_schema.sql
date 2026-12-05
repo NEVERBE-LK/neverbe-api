@@ -1,4 +1,4 @@
--- NEVERBE MySQL 8.4 / MariaDB 11.8 Schema (47 tables)
+-- NEVERBE MySQL 8.4 / MariaDB 11.8 Schema (45 tables)
 -- Standard: BIGINT UNSIGNED AUTO_INCREMENT `id` PK + UNIQUE `ref` on all entity tables
 -- Stateful JWT sessions via `user_sessions`
 -- Charset: utf8mb4 / utf8mb4_unicode_ci
@@ -905,7 +905,7 @@ CREATE TABLE IF NOT EXISTS `payment_records` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================
--- 7. WEBSITE, SETTINGS, TEMPLATES & NOTIFICATIONS (8 tables)
+-- 7. WEBSITE, SETTINGS & NOTIFICATIONS (6 tables)
 -- ============================================================
 
 CREATE TABLE IF NOT EXISTS `sliders` (
@@ -945,29 +945,6 @@ CREATE TABLE IF NOT EXISTS `shipping_rules` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_shipping_rules_ref` (`ref`),
   CONSTRAINT `chk_shipping_rules` CHECK (`min_weight` >= 0 AND `max_weight` >= `min_weight` AND `rate` >= 0)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `mail_templates` (
-  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  `ref` VARCHAR(64) NOT NULL,
-  `subject` VARCHAR(255) NOT NULL,
-  `html` MEDIUMTEXT NOT NULL,
-  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_mail_templates_ref` (`ref`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `sms_templates` (
-  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  `ref` VARCHAR(64) NOT NULL,
-  `name` VARCHAR(150) NOT NULL,
-  `en` TEXT NULL,
-  `si` TEXT NULL,
-  `ta` TEXT NULL,
-  `variables` JSON NULL,
-  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_sms_templates_ref` (`ref`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `notifications_sent` (

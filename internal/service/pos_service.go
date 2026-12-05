@@ -648,30 +648,13 @@ func (s *POSService) SendEBillSMS(ctx context.Context, orderID, phone string) er
 	}
 	ebillURL := strings.TrimRight(webBase, "/") + "/ebill/" + order.OrderID
 
-	body := fmt.Sprintf("NEVERBE e-Bill\nOrder #%s | Total: LKR %.2f\nView & download: %s", order.OrderID, order.Total, ebillURL)
-	if s.settingsRepo != nil {
-		var tpl *domain.SMSTemplate
-		for _, ref := range []string{"EBILL_SENT", "pos_ebill", "ebill"} {
-			if t, err := s.settingsRepo.GetSMSTemplate(ctx, ref); err == nil && t != nil {
-				tpl = t
-				break
-			}
-		}
-		if rendered := RenderMultilingualSMS(tpl, map[string]string{
-			"ebillUrl":  ebillURL,
-			"orderId":   order.OrderID,
-			"total":     fmt.Sprintf("%.2f", order.Total),
-			"storeName": order.StoreName,
-			"date":      order.CreatedAt,
-		}); rendered != "" {
-			body = rendered
-		}
-	}
-
+	body := BuildEBillSMS(*order, ebillURL)
 	if s.msg != nil {
-		if err := s.msg.SendSMS(ctx, normPhone, body); err != nil {
+		var sendErr error
+		body, sendErr = s.msg.SendEBillSMS(ctx, normPhone, *order, ebillURL)
+		if sendErr != nil {
 			_ = s.orderRepo.LogSentNotification(ctx, order.OrderID, "EBILL_SMS", normPhone, body, "FAILED", hashVal)
-			return apperror.Internal("Failed to send eBill SMS", err)
+			return apperror.Internal("Failed to send eBill SMS", sendErr)
 		}
 	}
 	_ = s.orderRepo.LogSentNotification(ctx, order.OrderID, "EBILL_SMS", normPhone, body, "SENT", hashVal)

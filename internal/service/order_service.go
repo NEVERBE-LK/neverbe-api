@@ -293,32 +293,15 @@ func (s *OrderService) dispatchOrderStatusNotification(orderRef, newStatus strin
 	if err != nil || order.Customer == nil {
 		return
 	}
-	vars := map[string]string{
-		"orderId":        order.OrderID,
-		"status":         newStatus,
-		"customerName":   order.Customer.Name,
-		"total":          fmt.Sprintf("%.2f", order.Total),
-		"trackingNumber": order.TrackingNumber,
-		"courier":        order.Courier,
-	}
 
-	if order.Customer.Email != "" && s.settingsRepo != nil {
-		_ = s.msg.SendTemplateEmail(ctx, []string{order.Customer.Email}, "order_status_update", vars)
-	}
-	if phone := FormatPhoneForSMS(order.Customer.Phone); phone != "" && s.settingsRepo != nil {
-		tplRef := "STATUS_UPDATE"
-		switch newStatus {
-		case "COMPLETED":
-			tplRef = "STATUS_COMPLETED"
-		case "CANCELLED":
-			tplRef = "STATUS_CANCELLED"
+	if email := strings.TrimSpace(order.Customer.Email); email != "" {
+		if err := s.msg.SendOrderStatusEmail(ctx, *order, newStatus); err == nil {
+			_ = s.repo.LogSentNotification(ctx, order.OrderID, "ORDER_STATUS_EMAIL", email, newStatus, "SENT", newStatus)
 		}
-		if tpl, err := s.settingsRepo.GetSMSTemplate(ctx, tplRef); err == nil && tpl != nil {
-			if body := RenderMultilingualSMS(tpl, vars); body != "" {
-				if err := s.msg.SendSMS(ctx, phone, body); err == nil {
-					_ = s.repo.LogSentNotification(ctx, order.OrderID, "ORDER_STATUS_SMS", phone, body, "SENT", newStatus)
-				}
-			}
+	}
+	if phone := FormatPhoneForSMS(firstNonEmpty(order.Customer.Phone, order.Customer.ShippingPhone)); phone != "" {
+		if body, err := s.msg.SendOrderStatusSMS(ctx, *order, newStatus); err == nil && body != "" {
+			_ = s.repo.LogSentNotification(ctx, order.OrderID, "ORDER_STATUS_SMS", phone, body, "SENT", newStatus)
 		}
 	}
 }

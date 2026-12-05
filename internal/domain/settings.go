@@ -45,25 +45,6 @@ type ShippingRule struct {
 	UpdatedAt     string   `json:"updatedAt"`
 }
 
-// EmailTemplate defines HTML email templates (`mail_templates` table).
-type EmailTemplate struct {
-	ID        string `json:"id"`
-	Subject   string `json:"subject"`
-	HTML      string `json:"html"`
-	UpdatedAt string `json:"updatedAt"`
-}
-
-// SMSTemplate defines multilingual SMS templates (`sms_templates` table).
-type SMSTemplate struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	EN        string   `json:"en"`
-	SI        string   `json:"si"`
-	TA        string   `json:"ta"`
-	Variables []string `json:"variables"`
-	UpdatedAt string   `json:"updatedAt"`
-}
-
 // OTPRecord represents an OTP verification entry (`otp_verifications` table).
 type OTPRecord struct {
 	ID         uint64

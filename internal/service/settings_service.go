@@ -21,7 +21,7 @@ import (
 	"server/internal/storage"
 )
 
-// SettingsService manages ERP settings, tax config, sliders/banners, navigation, shipping rules, and templates.
+// SettingsService manages ERP settings, tax config, sliders/banners, navigation, and shipping rules.
 type SettingsService struct {
 	repo        *repository.SettingsRepository
 	catalogRepo *repository.CatalogRepository
@@ -388,84 +388,4 @@ func computeRuleRate(r domain.ShippingRule, totalWeightKg float64) float64 {
 		return r.Rate + math.Ceil(extraWeight)*(*r.PerKgRate)
 	}
 	return r.Rate
-}
-
-// ==================== Templates ====================
-
-func (s *SettingsService) ListEmailTemplates(ctx context.Context) ([]domain.EmailTemplate, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	list, err := s.repo.ListMailTemplates(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load email templates", err)
-	}
-	return list, nil
-}
-
-func (s *SettingsService) UpdateEmailTemplate(ctx context.Context, ref, subject, html string) error {
-	if err := s.requireRepo(); err != nil {
-		return err
-	}
-	existing, err := s.repo.GetMailTemplate(ctx, ref)
-	if errors.Is(err, sql.ErrNoRows) {
-		return apperror.NotFound("Email Template not found")
-	}
-	if err != nil {
-		return apperror.Internal("Failed to load email template", err)
-	}
-	if strings.TrimSpace(subject) == "" {
-		subject = existing.Subject
-	}
-	if html == "" {
-		html = existing.HTML
-	}
-	if err := s.repo.UpsertMailTemplate(ctx, ref, subject, html); err != nil {
-		return apperror.Internal("Failed to update email template", err)
-	}
-	return nil
-}
-
-func (s *SettingsService) ListSMSTemplates(ctx context.Context) ([]domain.SMSTemplate, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	list, err := s.repo.ListSMSTemplates(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load SMS templates", err)
-	}
-	return list, nil
-}
-
-func (s *SettingsService) UpdateSMSTemplate(ctx context.Context, ref string, patch domain.SMSTemplate) error {
-	if err := s.requireRepo(); err != nil {
-		return err
-	}
-	existing, err := s.repo.GetSMSTemplate(ctx, ref)
-	if errors.Is(err, sql.ErrNoRows) {
-		return apperror.NotFound("Template not found")
-	}
-	if err != nil {
-		return apperror.Internal("Failed to load SMS template", err)
-	}
-	updated := *existing
-	if patch.Name != "" {
-		updated.Name = patch.Name
-	}
-	if patch.EN != "" {
-		updated.EN = patch.EN
-	}
-	if patch.SI != "" {
-		updated.SI = patch.SI
-	}
-	if patch.TA != "" {
-		updated.TA = patch.TA
-	}
-	if patch.Variables != nil {
-		updated.Variables = patch.Variables
-	}
-	if err := s.repo.UpsertSMSTemplate(ctx, updated); err != nil {
-		return apperror.Internal("Failed to update SMS template", err)
-	}
-	return nil
 }

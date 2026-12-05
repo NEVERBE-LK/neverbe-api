@@ -410,7 +410,7 @@ func registerERPRoutes(
 			inventoryGroup.PUT("/:inventoryId", middleware.RequirePermission(db, "update_inventory"), inv.UpdateInventoryQuantity)
 		}
 
-		// ERP, Tax, E-com Web & Messaging Settings
+		// ERP, Tax, and E-com Web Settings
 		settingsGroup := erpGroup.Group("/settings")
 		{
 			settingsGroup.GET("/erp", middleware.RequirePermission(db, "view_settings"), settings.GetERPSettings)
@@ -418,12 +418,6 @@ func registerERPRoutes(
 
 			settingsGroup.GET("/tax", middleware.RequirePermission(db, "view_tax_settings"), settings.GetTaxSettings)
 			settingsGroup.PUT("/tax", middleware.RequirePermission(db, "update_tax_settings"), settings.UpdateTaxSettings)
-
-			settingsGroup.GET("/email-templates", middleware.RequirePermission(db, "view_settings"), settings.ListEmailTemplates)
-			settingsGroup.PUT("/email-templates/:id", middleware.RequirePermission(db, "update_settings"), settings.UpdateEmailTemplate)
-
-			settingsGroup.GET("/sms-templates", middleware.RequirePermission(db, "view_settings"), settings.ListSMSTemplates)
-			settingsGroup.PUT("/sms-templates/:id", middleware.RequirePermission(db, "update_settings"), settings.UpdateSMSTemplate)
 
 			ecomWeb := settingsGroup.Group("/ecom-web")
 			{

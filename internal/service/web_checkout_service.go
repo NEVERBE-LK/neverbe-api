@@ -210,7 +210,7 @@ func (s *WebCheckoutService) SendCODOTP(ctx context.Context, phone, captchaToken
 	if err != nil {
 		return err
 	}
-	if err := s.msg.SendSMS(ctx, normPhone, fmt.Sprintf("Your verification code is %s. Valid for 5 minutes.", otpCode)); err != nil {
+	if err := s.msg.SendCheckoutOTPSMS(ctx, normPhone, otpCode); err != nil {
 		s.msg.RollbackLatestUnverifiedOTP(ctx, normPhone)
 		return apperror.Internal("Failed to send OTP.", err)
 	}
@@ -590,30 +590,15 @@ func (s *WebCheckoutService) SendOrderConfirmation(orderRef string) {
 	if err != nil || o.Customer == nil {
 		return
 	}
-	vars := map[string]string{
-		"orderId":       o.OrderID,
-		"customerName":  o.Customer.Name,
-		"name":          strings.Split(o.Customer.Name+" ", " ")[0],
-		"total":         fmt.Sprintf("LKR %.2f", o.Total),
-		"shippingFee":   fmt.Sprintf("LKR %.2f", o.ShippingFee),
-		"paymentMethod": o.PaymentMethod,
-		"paymentStatus": o.PaymentStatus,
-	}
 
-	if phone := FormatPhoneForSMS(o.Customer.Phone); phone != "" && s.settingsRepo != nil {
-		body := fmt.Sprintf("Neverbe: Order #%s confirmed. Total: LKR %.2f. Thank you!", strings.ToUpper(o.OrderID), o.Total)
-		if tpl, err := s.settingsRepo.GetSMSTemplate(ctx, "ORDER_CONFIRMED"); err == nil && tpl != nil {
-			if rendered := RenderMultilingualSMS(tpl, vars); rendered != "" {
-				body = rendered
-			}
-		}
-		if err := s.msg.SendSMS(ctx, phone, body); err == nil {
+	if phone := FormatPhoneForSMS(firstNonEmpty(o.Customer.Phone, o.Customer.ShippingPhone)); phone != "" {
+		if body, err := s.msg.SendOrderConfirmationSMS(ctx, *o); err == nil && body != "" {
 			_ = s.orderRepo.LogSentNotification(ctx, o.OrderID, "sms_confirm", phone, body, "SENT", o.OrderID)
 		}
 	}
-	if email := strings.TrimSpace(o.Customer.Email); email != "" && s.settingsRepo != nil {
-		if err := s.msg.SendTemplateEmail(ctx, []string{email}, "order_confirmation", vars); err == nil {
-			_ = s.orderRepo.LogSentNotification(ctx, o.OrderID, "email_confirm", email, vars["total"], "SENT", o.OrderID)
+	if email := strings.TrimSpace(o.Customer.Email); email != "" {
+		if err := s.msg.SendOrderConfirmationEmail(ctx, *o); err == nil {
+			_ = s.orderRepo.LogSentNotification(ctx, o.OrderID, "email_confirm", email, fmt.Sprintf("LKR %.2f", o.Total), "SENT", o.OrderID)
 		}
 	}
 }
@@ -709,11 +694,7 @@ func (s *WebCheckoutService) SendManualNotification(ctx context.Context, orderID
 				subj = "Update from NEVERBE"
 			}
 		}
-		htmlContent := strings.ReplaceAll(content, "\n", "<br/>")
-		if err := s.msg.SendTemplateEmail(ctx, []string{to}, "generic_notification", map[string]string{
-			"subject": subj,
-			"content": htmlContent,
-		}); err != nil {
+		if err := s.msg.SendNotificationEmail(ctx, to, subj, content); err != nil {
 			return apperror.Internal("Failed to send email", err)
 		}
 		_ = s.orderRepo.LogSentNotification(ctx, orderID, "manual_email", to, content, "SENT", "")
