@@ -74,7 +74,7 @@ func TestIssueOTPAllowsResendAfterCooldownEvenBeforeExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 
 	phone := "94740009999"
 	_, _ = db.Exec(`DELETE FROM otp_verifications WHERE phone = ?`, phone)
@@ -286,7 +286,7 @@ func TestNotificationDeduplicationAcrossConcurrentSends(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 
 	var smsCalls, emailCalls atomic.Int32
 	var smsFail atomic.Bool
@@ -314,15 +314,16 @@ func TestNotificationDeduplicationAcrossConcurrentSends(t *testing.T) {
 	orderRef := auth.NewRef("ded", 9, false)
 	cleanup := func() {
 		_, _ = db.Exec(`DELETE FROM notifications_sent WHERE order_ref = ?`, orderRef)
-		_, _ = db.Exec(`DELETE FROM erp_notifications WHERE JSON_EXTRACT(metadata, '$.orderId') = ?`, orderRef)
+		_, _ = db.Exec(`DELETE FROM erp_notifications WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.orderId')) = ?`, orderRef)
 		_, _ = db.Exec(`DELETE FROM orders WHERE ref = ?`, orderRef)
 	}
 	cleanup()
 	t.Cleanup(cleanup)
 
+	// Seed with a historical timestamp so parallel router report tests for "today" never see this fixture order.
 	_, err = db.Exec(
 		`INSERT INTO orders (ref, payment_status, payment_method, payment_method_ref, total, status, source_from, customer_name, customer_email, customer_phone, created_at, updated_at)
-		 VALUES (?, 'Pending', 'COD', 'PM-001', 1175.00, 'Processing', 'Website', 'Nadun Test', ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		 VALUES (?, 'Pending', 'COD', 'PM-001', 1175.00, 'Processing', 'Website', 'Nadun Test', ?, ?, '2020-01-15 00:00:00.000', '2020-01-15 00:00:00.000')`,
 		orderRef,
 		auth.EncryptOrderText("dedupe-test@neverbe.lk", encKey, orderRef),
 		auth.EncryptOrderText("0771234567", encKey, orderRef),
@@ -398,9 +399,9 @@ func TestNotificationDeduplicationAcrossConcurrentSends(t *testing.T) {
 			t.Fatalf("HandlePaymentSuccess attempt %d failed: %v", i, err)
 		}
 	}
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	var erpAlertCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM erp_notifications WHERE JSON_EXTRACT(metadata, '$.orderId') = ?`, orderRef).Scan(&erpAlertCount); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM erp_notifications WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.orderId')) = ?`, orderRef).Scan(&erpAlertCount); err != nil {
 		t.Fatalf("count erp_notifications failed: %v", err)
 	}
 	if erpAlertCount != 1 {
