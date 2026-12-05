@@ -7,10 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"server/internal/auth"
 	"server/internal/config"
 	"server/internal/domain"
 	"server/internal/repository"
@@ -271,5 +274,166 @@ func TestCentralizedEnglishEmailRenderers(t *testing.T) {
 	assertEnglishOnly(t, "NotificationEmail", nHTML)
 	if nSubj != "Order Note" || strings.Contains(nHTML, "<script>") || !strings.Contains(nHTML, "&lt;script&gt;alert(1)&lt;/script&gt;") || !strings.Contains(nHTML, "Line two") {
 		t.Fatalf("notification email escaping or formatting failed")
+	}
+}
+
+func TestNotificationDeduplicationAcrossConcurrentSends(t *testing.T) {
+	dsn := os.Getenv("MYSQL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("MYSQL_TEST_DSN not set")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+
+	var smsCalls, emailCalls atomic.Int32
+	var smsFail atomic.Bool
+
+	smsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		smsCalls.Add(1)
+		if smsFail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("Err:TemporaryFailure"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK:1-MSG_GSM-36 Uploaded_Successfully"))
+	}))
+	defer smsSrv.Close()
+
+	emailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		emailCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer emailSrv.Close()
+
+	encKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	orderRef := auth.NewRef("ded", 9, false)
+	cleanup := func() {
+		_, _ = db.Exec(`DELETE FROM notifications_sent WHERE order_ref = ?`, orderRef)
+		_, _ = db.Exec(`DELETE FROM erp_notifications WHERE JSON_EXTRACT(metadata, '$.orderId') = ?`, orderRef)
+		_, _ = db.Exec(`DELETE FROM orders WHERE ref = ?`, orderRef)
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	_, err = db.Exec(
+		`INSERT INTO orders (ref, payment_status, payment_method, payment_method_ref, total, status, source_from, customer_name, customer_email, customer_phone, created_at, updated_at)
+		 VALUES (?, 'Pending', 'COD', 'PM-001', 1175.00, 'Processing', 'Website', 'Nadun Test', ?, ?, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		orderRef,
+		auth.EncryptOrderText("dedupe-test@neverbe.lk", encKey, orderRef),
+		auth.EncryptOrderText("0771234567", encKey, orderRef),
+	)
+	if err != nil {
+		t.Fatalf("seed test order failed: %v", err)
+	}
+
+	orderRepo := repository.NewOrderRepository(db, encKey)
+	catalogRepo := repository.NewCatalogRepository(db)
+	invRepo := repository.NewInventoryRepository(db)
+	settingsRepo := repository.NewSettingsRepository(db)
+	notifRepo := repository.NewNotificationRepository(db)
+	cfg := config.Config{
+		MailtrapAPIKey: "test-mailtrap-key",
+		MailFrom:       "no-reply@neverbe.lk",
+		MailFromName:   "NEVERBE",
+		TextAPIKey:     "test-text-key",
+		WebBaseURL:     "https://neverbe.lk",
+	}
+	msg := NewMessagingService(cfg, settingsRepo)
+	msg.smsEndpoint = smsSrv.URL
+	msg.emailEndpoint = emailSrv.URL
+
+	checkoutSvc := NewWebCheckoutService(cfg, orderRepo, catalogRepo, settingsRepo, notifRepo, nil, msg, nil)
+	orderSvc := NewOrderService(orderRepo, settingsRepo, msg)
+	posSvc := NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, msg, nil)
+
+	// 1. Concurrent order confirmation calls (e.g. AddWebOrder + TriggerCODNotifications race) -> 1 SMS + 1 Email
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			checkoutSvc.SendOrderConfirmation(orderRef)
+		}()
+	}
+	wg.Wait()
+	if smsCalls.Load() != 1 || emailCalls.Load() != 1 {
+		t.Fatalf("expected 1 confirmation SMS and 1 email across concurrent callers, got sms=%d email=%d", smsCalls.Load(), emailCalls.Load())
+	}
+
+	// Sequential replay via TriggerCODNotifications must also be a no-op
+	if _, err := checkoutSvc.TriggerCODNotifications(context.Background(), orderRef, ""); err != nil {
+		t.Fatalf("TriggerCODNotifications error: %v", err)
+	}
+	if smsCalls.Load() != 1 || emailCalls.Load() != 1 {
+		t.Fatalf("expected no additional confirmation sends on TriggerCODNotifications replay, got sms=%d email=%d", smsCalls.Load(), emailCalls.Load())
+	}
+
+	// 2. Concurrent identical status notifications -> 1 SMS + 1 Email per distinct status/message
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			orderSvc.dispatchOrderStatusNotification(orderRef, "CANCELLED")
+		}()
+	}
+	wg.Wait()
+	if smsCalls.Load() != 2 || emailCalls.Load() != 2 {
+		t.Fatalf("expected +1 CANCELLED status SMS and +1 email, got total sms=%d email=%d", smsCalls.Load(), emailCalls.Load())
+	}
+
+	// Different status message ("COMPLETED") must still send once
+	orderSvc.dispatchOrderStatusNotification(orderRef, "COMPLETED")
+	if smsCalls.Load() != 3 || emailCalls.Load() != 3 {
+		t.Fatalf("expected +1 COMPLETED status SMS and +1 email, got total sms=%d email=%d", smsCalls.Load(), emailCalls.Load())
+	}
+
+	// 3. Duplicate IPG webhooks must not duplicate confirmation sends or ERP bell alerts
+	for i := 0; i < 3; i++ {
+		if err := checkoutSvc.HandlePaymentSuccess(context.Background(), orderRef, "PAY-123", "Paid"); err != nil {
+			t.Fatalf("HandlePaymentSuccess attempt %d failed: %v", i, err)
+		}
+	}
+	time.Sleep(150 * time.Millisecond)
+	var erpAlertCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM erp_notifications WHERE JSON_EXTRACT(metadata, '$.orderId') = ?`, orderRef).Scan(&erpAlertCount); err != nil {
+		t.Fatalf("count erp_notifications failed: %v", err)
+	}
+	if erpAlertCount != 1 {
+		t.Fatalf("expected exactly 1 ERP notification across repeated IPG webhooks, got %d", erpAlertCount)
+	}
+	if smsCalls.Load() != 3 || emailCalls.Load() != 3 {
+		t.Fatalf("expected IPG confirmation not to duplicate already-confirmed order, got sms=%d email=%d", smsCalls.Load(), emailCalls.Load())
+	}
+
+	// 4. Failed send releases dedupe claim so legitimate retry succeeds, then blocks duplicates
+	smsFail.Store(true)
+	if err := posSvc.SendEBillSMS(context.Background(), orderRef, "0771234567"); err == nil {
+		t.Fatalf("expected first SendEBillSMS to fail when gateway returns 500")
+	}
+	smsFail.Store(false)
+	if err := posSvc.SendEBillSMS(context.Background(), orderRef, "0771234567"); err != nil {
+		t.Fatalf("expected retry after FAILED claim to succeed, got: %v", err)
+	}
+	if err := posSvc.SendEBillSMS(context.Background(), orderRef, "0771234567"); err == nil {
+		t.Fatalf("expected second successful SendEBillSMS to be blocked as duplicate")
+	}
+	if smsCalls.Load() != 5 { // 3 prior + 1 failed attempt + 1 successful retry
+		t.Fatalf("expected 5 total SMS calls (including 1 failed retryable attempt), got %d", smsCalls.Load())
+	}
+
+	// 5. Duplicate manual notifications for same order & content are blocked
+	if err := checkoutSvc.SendManualNotification(context.Background(), orderRef, "sms", "Parcel dispatched today", "", ""); err != nil {
+		t.Fatalf("initial manual sms failed: %v", err)
+	}
+	if err := checkoutSvc.SendManualNotification(context.Background(), orderRef, "sms", "Parcel dispatched today", "", ""); err == nil {
+		t.Fatalf("expected duplicate manual sms to be rejected")
+	}
+	if smsCalls.Load() != 6 {
+		t.Fatalf("expected 6 total SMS calls, got %d", smsCalls.Load())
 	}
 }

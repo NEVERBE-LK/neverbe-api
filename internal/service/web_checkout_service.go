@@ -494,12 +494,12 @@ func (s *WebCheckoutService) HandlePaymentSuccess(ctx context.Context, orderID, 
 	}
 	if strings.HasSuffix(orderID, "-FEE") && strings.EqualFold(status, "Paid") {
 		parentID := strings.TrimSuffix(orderID, "-FEE")
-		updated, err := s.orderRepo.MarkDeliveryFeePrepaidTx(ctx, parentID, paymentID)
+		updated, newlyPrepaid, err := s.orderRepo.MarkDeliveryFeePrepaidTx(ctx, parentID, paymentID)
 		if err != nil {
 			return apperror.Internal("Failed to mark delivery fee prepaid", err)
 		}
 		go s.SendOrderConfirmation(updated.OrderID)
-		if s.notifRepo != nil {
+		if newlyPrepaid && s.notifRepo != nil {
 			custName := "Customer"
 			if updated.Customer != nil && updated.Customer.Name != "" {
 				custName = updated.Customer.Name
@@ -514,7 +514,7 @@ func (s *WebCheckoutService) HandlePaymentSuccess(ctx context.Context, orderID, 
 		return nil
 	}
 
-	updated, err := s.orderRepo.UpdateOrderPaymentTx(ctx, orderID, paymentID, status)
+	updated, newlyPaid, err := s.orderRepo.UpdateOrderPaymentTx(ctx, orderID, paymentID, status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return apperror.NotFound("Order not found")
 	}
@@ -523,7 +523,9 @@ func (s *WebCheckoutService) HandlePaymentSuccess(ctx context.Context, orderID, 
 	}
 	if strings.EqualFold(status, "Paid") {
 		go s.SendOrderConfirmation(updated.OrderID)
-		s.notifyNewOrder(updated, true, false)
+		if newlyPaid {
+			s.notifyNewOrder(updated, true, false)
+		}
 	}
 	return nil
 }
@@ -592,13 +594,32 @@ func (s *WebCheckoutService) SendOrderConfirmation(orderRef string) {
 	}
 
 	if phone := FormatPhoneForSMS(firstNonEmpty(o.Customer.Phone, o.Customer.ShippingPhone)); phone != "" {
-		if body, err := s.msg.SendOrderConfirmationSMS(ctx, *o); err == nil && body != "" {
-			_ = s.orderRepo.LogSentNotification(ctx, o.OrderID, "sms_confirm", phone, body, "SENT", o.OrderID)
+		body := BuildOrderConfirmationSMS(*o)
+		dedupeKey := repository.NotificationDedupeKey("sms_confirm", o.OrderID)
+		if claimRef, claimed, err := s.orderRepo.ClaimNotification(ctx, o.OrderID, "sms_confirm", phone, body, o.OrderID, dedupeKey); err == nil && claimed {
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := s.msg.SendSMS(ctx, phone, body); err != nil {
+				_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+			} else {
+				_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", body)
+			}
+			finalCancel()
 		}
 	}
 	if email := strings.TrimSpace(o.Customer.Email); email != "" {
-		if err := s.msg.SendOrderConfirmationEmail(ctx, *o); err == nil {
-			_ = s.orderRepo.LogSentNotification(ctx, o.OrderID, "email_confirm", email, fmt.Sprintf("LKR %.2f", o.Total), "SENT", o.OrderID)
+		subject, html, renderErr := s.msg.RenderOrderConfirmationEmail(*o)
+		if renderErr == nil {
+			summary := fmt.Sprintf("LKR %.2f", o.Total)
+			dedupeKey := repository.NotificationDedupeKey("email_confirm", o.OrderID)
+			if claimRef, claimed, err := s.orderRepo.ClaimNotification(ctx, o.OrderID, "email_confirm", email, summary, o.OrderID, dedupeKey); err == nil && claimed {
+				finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if err := s.msg.SendEmail(ctx, []string{email}, subject, html); err != nil {
+					_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+				} else {
+					_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", summary)
+				}
+				finalCancel()
+			}
 		}
 	}
 }
@@ -678,26 +699,76 @@ func (s *WebCheckoutService) SendManualNotification(ctx context.Context, orderID
 		return apperror.BadRequest("Recipient contact not found")
 	}
 
+	trimmedOrder := strings.TrimSpace(orderID)
+	trimmedContent := strings.TrimSpace(content)
+	if trimmedContent == "" {
+		return apperror.BadRequest("Message content is required")
+	}
+
 	switch strings.ToLower(strings.TrimSpace(notifType)) {
 	case "sms":
 		dest := FormatPhoneForSMS(to)
-		if err := s.msg.SendSMS(ctx, dest, content); err != nil {
+		if dest == "" {
+			return apperror.BadRequest("Valid recipient phone number is required")
+		}
+		hashVal := sha256Hex("manual_sms|" + trimmedOrder + "|" + dest + "|" + trimmedContent)
+		var dedupeKey string
+		if trimmedOrder != "" {
+			dedupeKey = repository.NotificationDedupeKey("manual_sms_order", trimmedOrder, dest, trimmedContent)
+		} else {
+			bucket := fmt.Sprintf("%d", time.Now().UTC().Unix()/300)
+			dedupeKey = repository.NotificationDedupeKey("manual_sms_custom", bucket, dest, trimmedContent)
+		}
+		claimRef, claimed, err := s.orderRepo.ClaimNotification(ctx, trimmedOrder, "manual_sms", dest, trimmedContent, hashVal, dedupeKey)
+		if err != nil {
+			return apperror.Internal("Failed to queue SMS", err)
+		}
+		if !claimed {
+			return apperror.BadRequest("This exact SMS message has already been sent.")
+		}
+		if err := s.msg.SendSMS(ctx, dest, trimmedContent); err != nil {
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+			finalCancel()
 			return apperror.Internal("Failed to send SMS", err)
 		}
-		_ = s.orderRepo.LogSentNotification(ctx, orderID, "manual_sms", dest, content, "SENT", "")
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", trimmedContent)
+		finalCancel()
 	case "email":
 		subj := strings.TrimSpace(subject)
 		if subj == "" {
-			if orderID != "" {
-				subj = "Update regarding your order #" + strings.ToUpper(orderID)
+			if trimmedOrder != "" {
+				subj = "Update regarding your order #" + strings.ToUpper(trimmedOrder)
 			} else {
 				subj = "Update from NEVERBE"
 			}
 		}
-		if err := s.msg.SendNotificationEmail(ctx, to, subj, content); err != nil {
+		dest := strings.ToLower(strings.TrimSpace(to))
+		hashVal := sha256Hex("manual_email|" + trimmedOrder + "|" + dest + "|" + subj + "|" + trimmedContent)
+		var dedupeKey string
+		if trimmedOrder != "" {
+			dedupeKey = repository.NotificationDedupeKey("manual_email_order", trimmedOrder, dest, subj, trimmedContent)
+		} else {
+			bucket := fmt.Sprintf("%d", time.Now().UTC().Unix()/300)
+			dedupeKey = repository.NotificationDedupeKey("manual_email_custom", bucket, dest, subj, trimmedContent)
+		}
+		claimRef, claimed, err := s.orderRepo.ClaimNotification(ctx, trimmedOrder, "manual_email", to, trimmedContent, hashVal, dedupeKey)
+		if err != nil {
+			return apperror.Internal("Failed to queue email", err)
+		}
+		if !claimed {
+			return apperror.BadRequest("This exact email message has already been sent.")
+		}
+		if err := s.msg.SendNotificationEmail(ctx, to, subj, trimmedContent); err != nil {
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+			finalCancel()
 			return apperror.Internal("Failed to send email", err)
 		}
-		_ = s.orderRepo.LogSentNotification(ctx, orderID, "manual_email", to, content, "SENT", "")
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", trimmedContent)
+		finalCancel()
 	default:
 		return apperror.BadRequest("Invalid notification type. Must be 'sms' or 'email'")
 	}

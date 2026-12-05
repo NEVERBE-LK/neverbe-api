@@ -263,48 +263,82 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 	return r.FindOrderByRef(ctx, o.OrderID, false, "")
 }
 
-// UpdateOrderPaymentTx updates payment status/id on PayHere or Koko webhook confirmation.
-func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, paymentID, paymentStatus string) (*domain.Order, error) {
+// UpdateOrderPaymentTx updates payment status/id on PayHere or Koko webhook confirmation
+// and returns (order, newlyPaid, err) so duplicate gateway webhooks stay idempotent.
+func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, paymentID, paymentStatus string) (*domain.Order, bool, error) {
 	now := time.Now().UTC()
+	newlyPaid := false
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var internalID uint64
-		var curStatus string
-		if err := tx.QueryRowContext(ctx, `SELECT id, status FROM orders WHERE ref = ? FOR UPDATE`, orderRef).Scan(&internalID, &curStatus); err != nil {
+		var curStatus, curPayStatus string
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT id, status, COALESCE(payment_status, '') FROM orders WHERE ref = ? FOR UPDATE`,
+			orderRef,
+		).Scan(&internalID, &curStatus, &curPayStatus); err != nil {
 			return err
 		}
+		alreadyPaid := strings.EqualFold(curPayStatus, "Paid")
+		if strings.EqualFold(paymentStatus, "Paid") && !alreadyPaid {
+			newlyPaid = true
+		}
+		// Never downgrade an already-Paid order back to Failed on out-of-order webhooks.
+		nextPayStatus := paymentStatus
+		if alreadyPaid && !strings.EqualFold(paymentStatus, "Paid") {
+			nextPayStatus = curPayStatus
+		}
 		newStatus := curStatus
-		if strings.EqualFold(paymentStatus, "Paid") && strings.EqualFold(curStatus, "Pending") {
+		if strings.EqualFold(nextPayStatus, "Paid") && strings.EqualFold(curStatus, "Pending") {
 			newStatus = "Processing"
 		}
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE orders SET payment_id = COALESCE(NULLIF(?,''), payment_id), payment_status = ?, status = ?, updated_at = ? WHERE id = ?`,
-			paymentID, paymentStatus, newStatus, now, internalID,
+			paymentID, nextPayStatus, newStatus, now, internalID,
 		); err != nil {
 			return err
 		}
-		if newStatus != curStatus {
+		if !strings.EqualFold(newStatus, curStatus) {
 			_, _ = tx.ExecContext(ctx, `INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)`, internalID, newStatus, now)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return r.FindOrderByRef(ctx, orderRef, false, "")
+	order, err := r.FindOrderByRef(ctx, orderRef, false, "")
+	return order, newlyPaid, err
 }
 
-// MarkDeliveryFeePrepaidTx marks high-risk COD prepaid delivery fee as paid and returns updated order.
-func (r *OrderRepository) MarkDeliveryFeePrepaidTx(ctx context.Context, orderRef, paymentID string) (*domain.Order, error) {
-	_, err := r.db.ExecContext(
-		ctx,
-		`UPDATE orders SET delivery_fee_prepaid = 1, delivery_fee_txn_id = ?, updated_at = UTC_TIMESTAMP(3) WHERE ref = ?`,
-		paymentID, orderRef,
-	)
+// MarkDeliveryFeePrepaidTx marks high-risk COD prepaid delivery fee as paid and returns
+// (order, newlyPrepaid, err) so repeated webhooks do not emit duplicate notifications.
+func (r *OrderRepository) MarkDeliveryFeePrepaidTx(ctx context.Context, orderRef, paymentID string) (*domain.Order, bool, error) {
+	newlyPrepaid := false
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		var internalID uint64
+		var wasPrepaid bool
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT id, delivery_fee_prepaid FROM orders WHERE ref = ? FOR UPDATE`,
+			orderRef,
+		).Scan(&internalID, &wasPrepaid); err != nil {
+			return err
+		}
+		newlyPrepaid = !wasPrepaid
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE orders SET delivery_fee_prepaid = 1, delivery_fee_txn_id = COALESCE(NULLIF(?,''), delivery_fee_txn_id), updated_at = UTC_TIMESTAMP(3) WHERE id = ?`,
+			paymentID, internalID,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return r.FindOrderByRef(ctx, orderRef, false, "")
+	order, err := r.FindOrderByRef(ctx, orderRef, false, "")
+	return order, newlyPrepaid, err
 }
 
 // LookupOnlineStockRef fetches `erp_settings.onlineStockId` or falls back to the first active stock ref.

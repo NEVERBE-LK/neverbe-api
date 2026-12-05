@@ -253,7 +253,8 @@ func (r *OrderRepository) UpdateOrderTx(ctx context.Context, existing *domain.Or
 	now := time.Now().UTC()
 	return database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var internalID uint64
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM orders WHERE ref = ? FOR UPDATE`, existing.OrderID).Scan(&internalID); err != nil {
+		var curStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT id, status FROM orders WHERE ref = ? FOR UPDATE`, existing.OrderID).Scan(&internalID, &curStatus); err != nil {
 			return err
 		}
 
@@ -364,7 +365,7 @@ func (r *OrderRepository) UpdateOrderTx(ctx context.Context, existing *domain.Or
 			}
 		}
 
-		if statusChanged {
+		if statusChanged && !strings.EqualFold(curStatus, merged.Status) {
 			_, err := tx.ExecContext(ctx, `INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)`, internalID, merged.Status, now)
 			return err
 		}

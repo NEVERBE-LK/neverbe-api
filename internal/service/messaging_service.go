@@ -28,19 +28,21 @@ import (
 
 // MessagingService centralizes English-only Email (Mailtrap HTTP), SMS (TextIt.biz HTTP), and OTP helpers.
 type MessagingService struct {
-	cfg          config.Config
-	settingsRepo *repository.SettingsRepository
-	httpClient   *http.Client
-	smsEndpoint  string
+	cfg           config.Config
+	settingsRepo  *repository.SettingsRepository
+	httpClient    *http.Client
+	smsEndpoint   string
+	emailEndpoint string
 }
 
 // NewMessagingService creates a MessagingService.
 func NewMessagingService(cfg config.Config, settingsRepo *repository.SettingsRepository) *MessagingService {
 	return &MessagingService{
-		cfg:          cfg,
-		settingsRepo: settingsRepo,
-		httpClient:   &http.Client{Timeout: 10 * time.Second},
-		smsEndpoint:  "https://api.textit.biz/",
+		cfg:           cfg,
+		settingsRepo:  settingsRepo,
+		httpClient:    &http.Client{Timeout: 10 * time.Second},
+		smsEndpoint:   "https://api.textit.biz/",
+		emailEndpoint: "https://send.api.mailtrap.io/api/send",
 	}
 }
 
@@ -126,7 +128,11 @@ func (m *MessagingService) SendEmail(ctx context.Context, to []string, subject, 
 	}
 	b, _ := json.Marshal(payload)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://send.api.mailtrap.io/api/send", bytes.NewReader(b))
+	endpoint := m.emailEndpoint
+	if endpoint == "" {
+		endpoint = "https://send.api.mailtrap.io/api/send"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
@@ -189,26 +195,26 @@ func (m *MessagingService) SendSMS(ctx context.Context, to, text string) error {
 	return nil
 }
 
-// IssueOTP checks rate-limit cooldown, creates an OTP hash row, and returns the plaintext code.
+func sha256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// IssueOTP checks rate-limit cooldown atomically, creates an OTP hash row, and returns the plaintext code.
 func (m *MessagingService) IssueOTP(ctx context.Context, phoneKey, email, purpose string, ttl time.Duration) (string, error) {
 	if m.settingsRepo == nil {
 		return "", apperror.ServiceUnavailable("Database not configured")
 	}
 	now := time.Now().UTC()
-	last, err := m.settingsRepo.FindLatestOTP(ctx, phoneKey)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", apperror.Internal("Failed to check OTP cooldown", err)
-	}
-	if err == nil && last != nil {
-		since := now.Unix() - last.CreatedTS
-		if since < 60 {
-			return "", apperror.BadRequest(fmt.Sprintf("Please wait %d seconds before requesting another code.", 60-since))
-		}
-	}
-
 	code := GenerateNumericOTP()
-	if err := m.settingsRepo.CreateOTP(ctx, "", phoneKey, email, HashOTP(code), purpose, now.Add(ttl)); err != nil {
+	retryAfter, err := m.settingsRepo.IssueOTPWithCooldown(
+		ctx, phoneKey, email, HashOTP(code), purpose, now.Add(ttl), 60*time.Second,
+	)
+	if err != nil {
 		return "", apperror.Internal("Failed to store OTP", err)
+	}
+	if retryAfter > 0 {
+		return "", apperror.BadRequest(fmt.Sprintf("Please wait %d seconds before requesting another code.", retryAfter))
 	}
 	return code, nil
 }

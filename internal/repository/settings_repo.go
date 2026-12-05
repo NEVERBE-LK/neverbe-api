@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"server/internal/auth"
@@ -255,6 +256,51 @@ func (r *SettingsRepository) FindLatestOTP(ctx context.Context, phoneKey string)
 		o.VerifiedAt = &s
 	}
 	return &o, nil
+}
+
+// IssueOTPWithCooldown checks the per-phone cooldown and creates a new OTP row inside a single transaction.
+// Returns (retryAfterSeconds, nil) if blocked by cooldown, or (0, nil) when created.
+func (r *SettingsRepository) IssueOTPWithCooldown(
+	ctx context.Context,
+	phoneKey, email, otpHash, purpose string,
+	expiresAt time.Time,
+	cooldown time.Duration,
+) (int64, error) {
+	now := time.Now().UTC()
+	var retryAfter int64
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		var createdAt sql.NullTime
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT created_at FROM otp_verifications WHERE phone = ? ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE`,
+			phoneKey,
+		).Scan(&createdAt)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && createdAt.Valid {
+			since := now.Unix() - createdAt.Time.UTC().Unix()
+			cooldownSecs := int64(cooldown.Seconds())
+			if since < cooldownSecs {
+				retryAfter = cooldownSecs - since
+				return nil
+			}
+		}
+
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO otp_verifications (ref, phone, email, otp_hash, purpose, attempts, verified, consumed, expires_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
+			auth.NewTempRef(), phoneKey, emptyToNull(email), otpHash, purpose, expiresAt.UTC(), now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		_, err = database.AssignRefTx(ctx, tx, "otp_verifications", id, auth.RefPrefixOTP)
+		return err
+	})
+	return retryAfter, err
 }
 
 func (r *SettingsRepository) CreateOTP(ctx context.Context, _ string, phoneKey, email, otpHash, purpose string, expiresAt time.Time) error {

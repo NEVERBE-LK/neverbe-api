@@ -283,10 +283,10 @@ func (s *OrderService) UpdateOrder(ctx context.Context, orderID string, p Update
 }
 
 func (s *OrderService) dispatchOrderStatusNotification(orderRef, newStatus string) {
-	if s.msg == nil {
+	if s.msg == nil || s.repo == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
 	order, err := s.repo.FindOrderByRef(ctx, orderRef, false, "")
@@ -295,13 +295,33 @@ func (s *OrderService) dispatchOrderStatusNotification(orderRef, newStatus strin
 	}
 
 	if email := strings.TrimSpace(order.Customer.Email); email != "" {
-		if err := s.msg.SendOrderStatusEmail(ctx, *order, newStatus); err == nil {
-			_ = s.repo.LogSentNotification(ctx, order.OrderID, "ORDER_STATUS_EMAIL", email, newStatus, "SENT", newStatus)
+		subject, html, renderErr := s.msg.RenderOrderStatusEmail(*order, newStatus)
+		if renderErr == nil {
+			msgHash := sha256Hex("ORDER_STATUS_EMAIL|" + order.OrderID + "|" + strings.ToLower(email) + "|" + subject + "|" + html)
+			dedupeKey := repository.NotificationDedupeKey("ORDER_STATUS_EMAIL", order.OrderID, strings.ToLower(email), subject, html)
+			if claimRef, claimed, err := s.repo.ClaimNotification(ctx, order.OrderID, "ORDER_STATUS_EMAIL", email, newStatus, msgHash, dedupeKey); err == nil && claimed {
+				finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if err := s.msg.SendEmail(ctx, []string{email}, subject, html); err != nil {
+					_ = s.repo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+				} else {
+					_ = s.repo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", newStatus)
+				}
+				finalCancel()
+			}
 		}
 	}
 	if phone := FormatPhoneForSMS(firstNonEmpty(order.Customer.Phone, order.Customer.ShippingPhone)); phone != "" {
-		if body, err := s.msg.SendOrderStatusSMS(ctx, *order, newStatus); err == nil && body != "" {
-			_ = s.repo.LogSentNotification(ctx, order.OrderID, "ORDER_STATUS_SMS", phone, body, "SENT", newStatus)
+		body := BuildOrderStatusSMS(*order, newStatus)
+		msgHash := sha256Hex("ORDER_STATUS_SMS|" + order.OrderID + "|" + phone + "|" + body)
+		dedupeKey := repository.NotificationDedupeKey("ORDER_STATUS_SMS", order.OrderID, phone, body)
+		if claimRef, claimed, err := s.repo.ClaimNotification(ctx, order.OrderID, "ORDER_STATUS_SMS", phone, body, msgHash, dedupeKey); err == nil && claimed {
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := s.msg.SendSMS(ctx, phone, body); err != nil {
+				_ = s.repo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+			} else {
+				_ = s.repo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", body)
+			}
+			finalCancel()
 		}
 	}
 }

@@ -624,16 +624,6 @@ func (s *POSService) SendEBillSMS(ctx context.Context, orderID, phone string) er
 		return apperror.BadRequest("Valid phone number is required")
 	}
 
-	hashSum := sha256.Sum256([]byte(orderID + ":" + normPhone))
-	hashVal := hex.EncodeToString(hashSum[:])
-	already, err := s.orderRepo.HasSentNotification(ctx, orderID, hashVal, "EBILL_SMS")
-	if err != nil {
-		return apperror.Internal("Failed to check notification status", err)
-	}
-	if already {
-		return apperror.BadRequest("Failed to send eBill SMS or rate limited.")
-	}
-
 	order, err := s.orderRepo.FindOrderByRef(ctx, orderID, false, "")
 	if errors.Is(err, sql.ErrNoRows) {
 		return apperror.NotFound("Order not found")
@@ -647,17 +637,31 @@ func (s *POSService) SendEBillSMS(ctx context.Context, orderID, phone string) er
 		webBase = s.msg.Config().WebBaseURL
 	}
 	ebillURL := strings.TrimRight(webBase, "/") + "/ebill/" + order.OrderID
-
 	body := BuildEBillSMS(*order, ebillURL)
+
+	hashSum := sha256.Sum256([]byte(order.OrderID + ":" + normPhone))
+	hashVal := hex.EncodeToString(hashSum[:])
+	dedupeKey := repository.NotificationDedupeKey("EBILL_SMS", order.OrderID, normPhone)
+
+	claimRef, claimed, err := s.orderRepo.ClaimNotification(ctx, order.OrderID, "EBILL_SMS", normPhone, body, hashVal, dedupeKey)
+	if err != nil {
+		return apperror.Internal("Failed to check notification status", err)
+	}
+	if !claimed {
+		return apperror.BadRequest("eBill SMS has already been sent to this phone number for this order.")
+	}
+
 	if s.msg != nil {
-		var sendErr error
-		body, sendErr = s.msg.SendEBillSMS(ctx, normPhone, *order, ebillURL)
-		if sendErr != nil {
-			_ = s.orderRepo.LogSentNotification(ctx, order.OrderID, "EBILL_SMS", normPhone, body, "FAILED", hashVal)
+		if sendErr := s.msg.SendSMS(ctx, normPhone, body); sendErr != nil {
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+			finalCancel()
 			return apperror.Internal("Failed to send eBill SMS", sendErr)
 		}
 	}
-	_ = s.orderRepo.LogSentNotification(ctx, order.OrderID, "EBILL_SMS", normPhone, body, "SENT", hashVal)
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", body)
+	finalCancel()
 	return nil
 }
 

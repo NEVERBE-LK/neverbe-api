@@ -956,9 +956,11 @@ CREATE TABLE IF NOT EXISTS `notifications_sent` (
   `content` TEXT NULL,
   `status` VARCHAR(24) NULL,
   `hash_value` CHAR(64) NULL,
+  `dedupe_key` VARCHAR(128) NULL DEFAULT NULL,
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_notifications_sent_ref` (`ref`),
+  UNIQUE KEY `uq_notifications_sent_dedupe` (`dedupe_key`),
   KEY `idx_notifications_sent_order` (`order_ref`),
   KEY `idx_notifications_sent_type_created` (`type`, `created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
