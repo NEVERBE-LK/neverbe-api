@@ -300,16 +300,55 @@ func (h *POSHandler) ProcessExchange(c *gin.Context) {
 		response.HandleError(c, apperror.BadRequest("At least one returned item is required"))
 		return
 	}
-	actorRef, actorName := actorFromContext(c)
-	ex, err := h.svc.ProcessExchange(c.Request.Context(), req, actorRef, actorName)
+	ex, cn, err := h.svc.ProcessExchange(c.Request.Context(), req, orderActorFromContext(c))
 	if err != nil {
 		response.HandleError(c, err)
 		return
 	}
 	response.JSON(c, http.StatusOK, gin.H{
-		"success":  true,
-		"exchange": ex,
-		"message":  "Exchange processed successfully",
+		"success":    true,
+		"exchange":   ex,
+		"creditNote": cn,
+		"message":    "Exchange processed successfully",
+	})
+}
+
+func (h *POSHandler) ProcessReturn(c *gin.Context) {
+	var req service.ProcessReturnRequest
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, ret, cn, err := h.svc.ProcessPOSReturn(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{
+		"success":    true,
+		"message":    "POS return processed successfully",
+		"order":      updated,
+		"return":     ret,
+		"creditNote": cn,
+	})
+}
+
+func (h *POSHandler) VoidOrder(c *gin.Context) {
+	var req service.CancelOrderRequest
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, cn, err := h.svc.VoidPOSOrder(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{
+		"success":    true,
+		"message":    "POS order voided successfully",
+		"order":      updated,
+		"creditNote": cn,
 	})
 }
 

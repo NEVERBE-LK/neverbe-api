@@ -84,6 +84,25 @@ func computeOrderEconomics(o repository.OrderAnalyticsRow) orderEconomics {
 	discountFromGross := math.Max(0, itemsGross-netSale)
 	discount := math.Max(discountFromGross, math.Max(itemDiscounts, orderLevelDiscount))
 	grossSale := math.Max(itemsGross, netSale+discount)
+
+	// Apply immutable Return adjustments (partial returns keep remaining order revenue; damaged items retain COGS expense)
+	for _, ra := range o.ReturnAdjustments {
+		netSale = math.Max(0, netSale-ra.ReturnTotal)
+		grossSale = math.Max(0, grossSale-ra.ReturnTotal)
+		buyingCost = math.Max(0, buyingCost-ra.RestockedCOGS)
+		itemsSold -= ra.ReturnedUnits
+	}
+	// Apply immutable Exchange adjustments (original invoice stays intact; net revenue & COGS reflect the exchange delta)
+	for _, ex := range o.ExchangeAdjustments {
+		netSale = math.Max(0, netSale+ex.PriceDifference)
+		grossSale = math.Max(0, grossSale+ex.PriceDifference)
+		buyingCost = math.Max(0, buyingCost+ex.ReplacementCOGS-ex.RestockedCOGS)
+		itemsSold += ex.NetUnits
+	}
+	if itemsSold < 0 {
+		itemsSold = 0
+	}
+
 	profit := netSale + o.Fee - buyingCost - o.TransactionFeeCharge
 
 	return orderEconomics{
@@ -340,15 +359,23 @@ func (s *AnalyticsService) GetOrderStatusDistribution(ctx context.Context) (doma
 
 	var dist domain.OrderStatusDistribution
 	for _, o := range orders {
-		switch strings.ToLower(strings.TrimSpace(o.Status)) {
-		case "pending":
+		switch domain.NormalizeOrderStatus(o.Status) {
+		case domain.OrderStatusPending:
 			dist.Pending++
-		case "processing":
+		case domain.OrderStatusProcessing:
 			dist.Processing++
-		case "completed":
+		case domain.OrderStatusShipped:
+			dist.Shipped++
+		case domain.OrderStatusDelivered:
+			dist.Delivered++
+		case domain.OrderStatusCompleted:
 			dist.Completed++
-		case "cancelled", "canceled":
+		case domain.OrderStatusCancelled:
 			dist.Cancelled++
+		case domain.OrderStatusReturned:
+			dist.Returned++
+		case domain.OrderStatusRefusedRTO:
+			dist.RefusedRTO++
 		}
 	}
 	return dist, nil
@@ -524,13 +551,18 @@ func (s *AnalyticsService) GetRecentOrders(ctx context.Context, limit int) ([]do
 		if name == "" {
 			name = "Guest Customer"
 		}
+		netAmt := o.Total
+		if o.NetTotal > 0 || domain.IsTerminalOrderStatus(o.Status) || domain.NormalizePaymentStatus(o.PaymentStatus) == domain.PaymentStatusRefunded {
+			netAmt = o.NetTotal
+		}
 		out = append(out, domain.RecentOrderItem{
 			OrderID:        o.Ref,
+			Status:         o.Status,
 			PaymentStatus:  o.PaymentStatus,
 			CustomerName:   name,
 			GrossAmount:    ec.grossSale,
 			DiscountAmount: o.Discount,
-			NetAmount:      o.Total,
+			NetAmount:      netAmt,
 			CreatedAt:      o.CreatedAt.In(slZone).Format("2006-01-02 15:04:05"),
 		})
 	}

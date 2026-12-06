@@ -31,6 +31,8 @@ const (
 	RefPrefixCoupon          = "CPN"
 	RefPrefixCouponUsage     = "CPU"
 	RefPrefixExchange        = "EXG"
+	RefPrefixOrderReturn     = "RET"
+	RefPrefixCreditNote      = "CRN"
 	RefPrefixBankAccount     = "BNK"
 	RefPrefixExpenseCategory = "EXC"
 	RefPrefixPaymentMethod   = "PM"

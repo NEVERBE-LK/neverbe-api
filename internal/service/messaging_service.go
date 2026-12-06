@@ -323,8 +323,10 @@ func BuildOrderStatusSMS(o domain.Order, newStatus string) string {
 	statusUpper := strings.ToUpper(strings.TrimSpace(newStatus))
 
 	switch statusUpper {
-	case "COMPLETED":
-		msg := fmt.Sprintf("NEVERBE: Great news %s! Your order #%s has been completed & shipped.", name, orderID)
+	case "PROCESSING":
+		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s is confirmed and being packed. We'll send your tracking number once shipped.", name, orderID)
+	case "SHIPPED":
+		msg := fmt.Sprintf("NEVERBE: Good news %s! Your order #%s has been shipped.", name, orderID)
 		tracking := strings.TrimSpace(o.TrackingNumber)
 		courier := strings.TrimSpace(o.Courier)
 		if tracking != "" && courier != "" {
@@ -333,12 +335,77 @@ func BuildOrderStatusSMS(o domain.Order, newStatus string) string {
 			msg += fmt.Sprintf(" Tracking: %s.", tracking)
 		}
 		return msg
-	case "CANCELLED":
+	case "DELIVERED":
+		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s has been delivered. Thank you for shopping with NEVERBE!", name, orderID)
+	case "COMPLETED":
+		msg := fmt.Sprintf("NEVERBE: Thank you %s! Your order #%s is now complete.", name, orderID)
+		tracking := strings.TrimSpace(o.TrackingNumber)
+		courier := strings.TrimSpace(o.Courier)
+		if tracking != "" && courier != "" {
+			msg += fmt.Sprintf(" %s Tracking: %s.", courier, tracking)
+		} else if tracking != "" {
+			msg += fmt.Sprintf(" Tracking: %s.", tracking)
+		}
+		return msg
+	case "CANCELLED", "VOIDED":
+		if o.RefundedAmount > 0 || o.PaidAmount > 0 {
+			return fmt.Sprintf("NEVERBE: Hi %s, your order #%s has been cancelled and your refund is being processed. Questions? Call 070 520 8990.", name, orderID)
+		}
 		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s has been cancelled. For details or assistance, call 070 520 8990.", name, orderID)
-	case "PROCESSING":
-		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s is now being processed and packed.", name, orderID)
+	case "REFUSED (RTO)", "REFUSED", "RTO":
+		return fmt.Sprintf("NEVERBE: Hi %s, delivery for order #%s was returned to sender (RTO). To arrange redelivery or assistance, call 070 520 8990.", name, orderID)
+	case "RETURNED":
+		return fmt.Sprintf("NEVERBE: Hi %s, your return for order #%s has been processed. Call 070 520 8990 if you need any help.", name, orderID)
 	default:
 		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s status has been updated to %s.", name, orderID, statusUpper)
+	}
+}
+
+// BuildCreditNoteSMS returns the single-language English SMS for a refund / credit note issuance.
+func BuildCreditNoteSMS(o domain.Order, cn domain.CreditNote) string {
+	name := resolveCustomerFirstName(o.Customer)
+	orderID := formatOrderDisplayID(o.OrderID)
+	cnID := formatOrderDisplayID(cn.ID)
+	method := formatRefundMethodLabel(cn.RefundMethod)
+	if strings.EqualFold(cn.RefundMethod, domain.RefundMethodStoreCredit) {
+		return fmt.Sprintf("NEVERBE: Hi %s, Store Credit %s for %s has been issued for order #%s. Present this reference in-store or contact 070 520 8990.", name, cnID, formatLKR(cn.Amount), orderID)
+	}
+	return fmt.Sprintf("NEVERBE: Hi %s, Credit Note %s for %s (%s) has been issued for order #%s. For assistance, call 070 520 8990.", name, cnID, formatLKR(cn.Amount), method, orderID)
+}
+
+// BuildExchangeSMS returns the single-language English SMS for a processed exchange.
+func BuildExchangeSMS(o domain.Order, ex domain.ExchangeRecord, cn *domain.CreditNote, ebillURL string) string {
+	name := resolveCustomerFirstName(o.Customer)
+	orderID := formatOrderDisplayID(o.OrderID)
+	exID := formatOrderDisplayID(ex.ID)
+	var settlement string
+	if ex.PriceDifference > 0 {
+		settlement = fmt.Sprintf(" Balance paid: %s.", formatLKR(ex.PriceDifference))
+	} else if ex.PriceDifference < 0 {
+		amt := -ex.PriceDifference
+		if cn != nil && cn.ID != "" {
+			settlement = fmt.Sprintf(" %s issued (%s: %s).", formatRefundMethodLabel(cn.RefundMethod), formatOrderDisplayID(cn.ID), formatLKR(amt))
+		} else {
+			settlement = fmt.Sprintf(" Refund/Credit: %s.", formatLKR(amt))
+		}
+	}
+	link := strings.TrimSpace(ebillURL)
+	if link != "" {
+		return fmt.Sprintf("NEVERBE: Hi %s, Exchange %s for order #%s is complete.%s View receipt: %s", name, exID, orderID, settlement, link)
+	}
+	return fmt.Sprintf("NEVERBE: Hi %s, Exchange %s for order #%s is complete.%s", name, exID, orderID, settlement)
+}
+
+func formatRefundMethodLabel(method string) string {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case domain.RefundMethodBankTransfer:
+		return "Bank Transfer"
+	case domain.RefundMethodCardIPG:
+		return "Card / IPG Refund"
+	case domain.RefundMethodStoreCredit:
+		return "Store Credit"
+	default:
+		return "Cash Refund"
 	}
 }
 
@@ -429,15 +496,48 @@ type orderConfirmEmailData struct {
 type orderStatusEmailData struct {
 	OrderID        string
 	Status         string
+	BadgeTone      string // danger, success, info, warning
 	Headline       string
 	CustomerName   string
 	Message        string
 	Courier        string
 	TrackingNumber string
+	ExtraLabel     string
+	ExtraValue     string
 	ActionURL      string
 	ActionLabel    string
 	HelpURL        string
 	ReturnsURL     string
+}
+
+type creditNoteEmailData struct {
+	CreditNoteID string
+	OrderID      string
+	CustomerName string
+	TypeLabel    string
+	Amount       string
+	RefundMethod string
+	ReferenceNo  string
+	Reason       string
+	ReceiptURL   string
+	HelpURL      string
+	ReturnsURL   string
+}
+
+type exchangeEmailData struct {
+	ExchangeID       string
+	OrderID          string
+	CustomerName     string
+	ReturnedSummary  []string
+	ReplacedSummary  []string
+	ReturnTotal      string
+	ReplacementTotal string
+	SettlementLabel  string
+	SettlementAmount string
+	CreditNoteID     string
+	ReceiptURL       string
+	HelpURL          string
+	ReturnsURL       string
 }
 
 type passwordResetEmailData struct {
@@ -602,12 +702,16 @@ var (
   <div style="padding:20px 8px;width:100%;box-sizing:border-box;">
     <div style="max-width:600px;margin:0 auto;background-color:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.05);border:1px solid #e2e8f0;">` + emailHeaderHTML + `
       <div style="padding:28px 28px 0 28px;text-align:center;">
-        {{if eq .Status "CANCELLED"}}
+        {{if eq .BadgeTone "danger"}}
         <div style="display:inline-block;padding:6px 16px;background-color:#fef2f2;color:#dc2626;border-radius:99px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:16px;border:1px solid #fecaca;">
           {{.Status}}
         </div>
-        {{else if eq .Status "COMPLETED"}}
+        {{else if eq .BadgeTone "success"}}
         <div style="display:inline-block;padding:6px 16px;background-color:#f0fdf4;color:#16a34a;border-radius:99px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:16px;border:1px solid #bbf7d0;">
+          {{.Status}}
+        </div>
+        {{else if eq .BadgeTone "info"}}
+        <div style="display:inline-block;padding:6px 16px;background-color:#eff6ff;color:#2563eb;border-radius:99px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:16px;border:1px solid #bfdbfe;">
           {{.Status}}
         </div>
         {{else}}
@@ -626,10 +730,11 @@ var (
           <p style="font-size:15px;line-height:1.6;color:#334155;margin:0;">
             {{.Message}}
           </p>
-          {{if or .Courier .TrackingNumber}}
-          <div style="margin-top:12px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:13px;color:#475569;line-height:1.6;">
+          {{if or .Courier .TrackingNumber .ExtraValue}}
+          <div style="margin-top:12px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:13px;color:#475569;line-height:1.7;">
             {{if .Courier}}<strong>Courier:</strong> {{.Courier}}<br />{{end}}
-            {{if .TrackingNumber}}<strong>Tracking Number:</strong> <span style="font-family:monospace;font-weight:700;color:#0f172a;">{{.TrackingNumber}}</span>{{end}}
+            {{if .TrackingNumber}}<strong>Tracking Number:</strong> <span style="font-family:monospace;font-weight:700;color:#0f172a;">{{.TrackingNumber}}</span><br />{{end}}
+            {{if .ExtraValue}}<strong>{{.ExtraLabel}}:</strong> {{.ExtraValue}}{{end}}
           </div>
           {{end}}
         </div>
@@ -637,6 +742,82 @@ var (
         <div style="text-align:center;">
           <a href="{{.ActionURL}}" style="display:inline-block;background-color:#0e331c;color:#ffffff;padding:13px 28px;border-radius:99px;text-decoration:none;font-weight:700;font-size:14px;text-transform:uppercase;letter-spacing:0.05em;">
             {{.ActionLabel}}
+          </a>
+        </div>
+      </div>
+` + emailFooterHTML + `
+    </div>
+  </div>
+</body>
+</html>`))
+
+	creditNoteTpl = htmltemplate.Must(htmltemplate.New("credit_note").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1.0" /></head>
+<body style="margin:0;padding:0;background-color:#f8fafc;font-family:'Inter',ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
+  <div style="padding:20px 8px;width:100%;box-sizing:border-box;">
+    <div style="max-width:600px;margin:0 auto;background-color:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.05);border:1px solid #e2e8f0;">` + emailHeaderHTML + `
+      <div style="padding:28px 28px 0 28px;text-align:center;">
+        <div style="display:inline-block;padding:6px 16px;background-color:#f0fdf4;color:#16a34a;border-radius:99px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:16px;border:1px solid #bbf7d0;">
+          CREDIT NOTE {{.CreditNoteID}}
+        </div>
+        <h1 style="font-size:24px;font-weight:800;color:#0f172a;margin:0 0 10px 0;letter-spacing:-0.02em;">{{.TypeLabel}}</h1>
+        <p style="font-size:15px;line-height:1.6;color:#475569;margin:0 0 22px 0;">
+          Hi {{.CustomerName}}, a credit note has been issued for order <strong>#{{.OrderID}}</strong>.
+        </p>
+      </div>
+      <div style="padding:0 28px 28px 28px;">
+        <div style="background-color:#f8fafc;border-radius:12px;padding:18px;border:1px solid #e2e8f0;margin-bottom:22px;font-size:14px;color:#334155;line-height:1.8;">
+          <div><strong>Credit Note Ref:</strong> <span style="font-family:monospace;font-weight:700;">{{.CreditNoteID}}</span></div>
+          <div><strong>Amount:</strong> <strong style="color:#0e331c;font-size:16px;">{{.Amount}}</strong></div>
+          <div><strong>Method:</strong> {{.RefundMethod}}</div>
+          {{if .ReferenceNo}}<div><strong>Reference No:</strong> {{.ReferenceNo}}</div>{{end}}
+          {{if .Reason}}<div><strong>Reason:</strong> {{.Reason}}</div>{{end}}
+        </div>
+        <div style="text-align:center;">
+          <a href="{{.ReceiptURL}}" style="display:inline-block;background-color:#0e331c;color:#ffffff;padding:13px 28px;border-radius:99px;text-decoration:none;font-weight:700;font-size:14px;text-transform:uppercase;letter-spacing:0.05em;">
+            View Updated Receipt
+          </a>
+        </div>
+      </div>
+` + emailFooterHTML + `
+    </div>
+  </div>
+</body>
+</html>`))
+
+	exchangeTpl = htmltemplate.Must(htmltemplate.New("exchange_summary").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1.0" /></head>
+<body style="margin:0;padding:0;background-color:#f8fafc;font-family:'Inter',ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#111827;">
+  <div style="padding:20px 8px;width:100%;box-sizing:border-box;">
+    <div style="max-width:600px;margin:0 auto;background-color:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.05);border:1px solid #e2e8f0;">` + emailHeaderHTML + `
+      <div style="padding:28px 28px 0 28px;text-align:center;">
+        <div style="display:inline-block;padding:6px 16px;background-color:#eff6ff;color:#2563eb;border-radius:99px;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:16px;border:1px solid #bfdbfe;">
+          EXCHANGE {{.ExchangeID}}
+        </div>
+        <h1 style="font-size:24px;font-weight:800;color:#0f172a;margin:0 0 10px 0;letter-spacing:-0.02em;">Exchange Completed</h1>
+        <p style="font-size:15px;line-height:1.6;color:#475569;margin:0 0 22px 0;">
+          Hi {{.CustomerName}}, your exchange for original order <strong>#{{.OrderID}}</strong> has been processed.
+        </p>
+      </div>
+      <div style="padding:0 28px 28px 28px;">
+        <div style="background-color:#f8fafc;border-radius:12px;padding:18px;border:1px solid #e2e8f0;margin-bottom:18px;font-size:14px;color:#334155;line-height:1.7;">
+          <div style="font-weight:700;color:#0f172a;margin-bottom:6px;">Returned Items ({{.ReturnTotal}})</div>
+          {{range .ReturnedSummary}}<div>&bull; {{.}}</div>{{end}}
+          {{if .ReplacedSummary}}
+          <div style="font-weight:700;color:#0f172a;margin-top:14px;margin-bottom:6px;">Replacement Items ({{.ReplacementTotal}})</div>
+          {{range .ReplacedSummary}}<div>&bull; {{.}}</div>{{end}}
+          {{end}}
+          {{if .SettlementAmount}}
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid #cbd5e1;font-weight:700;color:#0e331c;">
+            {{.SettlementLabel}}: {{.SettlementAmount}}{{if .CreditNoteID}} ({{.CreditNoteID}}){{end}}
+          </div>
+          {{end}}
+        </div>
+        <div style="text-align:center;">
+          <a href="{{.ReceiptURL}}" style="display:inline-block;background-color:#0e331c;color:#ffffff;padding:13px 28px;border-radius:99px;text-decoration:none;font-weight:700;font-size:14px;text-transform:uppercase;letter-spacing:0.05em;">
+            View Order Receipt
           </a>
         </div>
       </div>
@@ -788,36 +969,68 @@ func (m *MessagingService) RenderOrderStatusEmail(o domain.Order, newStatus stri
 	baseURL := m.webBaseURL()
 
 	headline := "Order Update"
+	badgeTone := "warning"
 	message := fmt.Sprintf("Your order #%s status has been updated to %s.", orderID, statusUpper)
 	actionURL := baseURL + "/ebill/" + url.PathEscape(o.OrderID)
 	actionLabel := "View Order Receipt"
+	extraLabel := ""
+	extraValue := ""
 
 	switch statusUpper {
+	case "PROCESSING":
+		headline = "Order Confirmed & Being Packed"
+		badgeTone = "warning"
+		message = fmt.Sprintf("Your order #%s has been confirmed and is currently being packed by our team. We'll notify you as soon as it ships.", orderID)
+	case "SHIPPED":
+		headline = "Your Order Has Shipped"
+		badgeTone = "info"
+		message = fmt.Sprintf("Great news! Your order #%s has been handed over to our courier partner and is on its way to you.", orderID)
+		actionLabel = "Track & View Receipt"
+	case "DELIVERED":
+		headline = "Order Delivered"
+		badgeTone = "success"
+		message = fmt.Sprintf("Your order #%s has been delivered. We hope you love your purchase!", orderID)
 	case "COMPLETED":
-		headline = "Order Shipped & Completed"
-		if strings.TrimSpace(o.TrackingNumber) != "" {
-			message = fmt.Sprintf("Great news! Your order #%s has been completed and handed over for delivery.", orderID)
-		} else {
-			message = fmt.Sprintf("Great news! Your order #%s has been completed and dispatched.", orderID)
-		}
-	case "CANCELLED":
+		headline = "Order Completed"
+		badgeTone = "success"
+		message = fmt.Sprintf("Thank you for shopping with NEVERBE! Your order #%s is now complete.", orderID)
+	case "CANCELLED", "VOIDED":
 		headline = "Order Cancelled"
-		message = fmt.Sprintf("Your order #%s has been cancelled. If you have already completed an online payment or need further details, please reach out to our team.", orderID)
+		badgeTone = "danger"
+		if o.RefundedAmount > 0 || o.PaidAmount > 0 {
+			message = fmt.Sprintf("Your order #%s has been cancelled. A credit note / refund is being processed for your payment.", orderID)
+		} else {
+			message = fmt.Sprintf("Your order #%s has been cancelled. If you have any questions or would like to reorder, please contact our team.", orderID)
+		}
+		if strings.TrimSpace(o.CancelReason) != "" {
+			extraLabel = "Reason"
+			extraValue = strings.TrimSpace(o.CancelReason)
+		}
 		actionURL = baseURL + "/contact"
 		actionLabel = "Contact Support"
-	case "PROCESSING":
-		headline = "Order Is Being Prepared"
-		message = fmt.Sprintf("Your order #%s is currently being processed and packed by our team. We'll notify you as soon as it ships.", orderID)
+	case "REFUSED (RTO)", "REFUSED", "RTO":
+		headline = "Delivery Returned to Sender (RTO)"
+		badgeTone = "danger"
+		message = fmt.Sprintf("Delivery for order #%s could not be completed and was returned to our warehouse. Please reach out if you would like to reschedule delivery.", orderID)
+		actionURL = baseURL + "/contact"
+		actionLabel = "Contact Support"
+	case "RETURNED":
+		headline = "Order Return Processed"
+		badgeTone = "info"
+		message = fmt.Sprintf("Your return for order #%s has been processed. Any applicable refund or credit note details are shown on your updated receipt.", orderID)
 	}
 
 	data := orderStatusEmailData{
 		OrderID:        orderID,
 		Status:         statusUpper,
+		BadgeTone:      badgeTone,
 		Headline:       headline,
 		CustomerName:   resolveCustomerName(o.Customer),
 		Message:        message,
 		Courier:        strings.TrimSpace(o.Courier),
 		TrackingNumber: strings.TrimSpace(o.TrackingNumber),
+		ExtraLabel:     extraLabel,
+		ExtraValue:     extraValue,
 		ActionURL:      actionURL,
 		ActionLabel:    actionLabel,
 		HelpURL:        baseURL + "/contact",
@@ -829,6 +1042,97 @@ func (m *MessagingService) RenderOrderStatusEmail(o domain.Order, newStatus stri
 		return "", "", err
 	}
 	return fmt.Sprintf("Order Update: #%s - %s", orderID, statusUpper), buf.String(), nil
+}
+
+// RenderCreditNoteEmail builds the English subject and sanitized HTML for a Credit Note / Refund email.
+func (m *MessagingService) RenderCreditNoteEmail(o domain.Order, cn domain.CreditNote) (string, string, error) {
+	orderID := formatOrderDisplayID(o.OrderID)
+	cnID := formatOrderDisplayID(cn.ID)
+	baseURL := m.webBaseURL()
+
+	typeLabel := "Refund & Credit Note Issued"
+	if strings.EqualFold(cn.RefundMethod, domain.RefundMethodStoreCredit) {
+		typeLabel = "Store Credit Issued"
+	}
+
+	data := creditNoteEmailData{
+		CreditNoteID: cnID,
+		OrderID:      orderID,
+		CustomerName: resolveCustomerName(o.Customer),
+		TypeLabel:    typeLabel,
+		Amount:       formatLKR(cn.Amount),
+		RefundMethod: formatRefundMethodLabel(cn.RefundMethod),
+		ReferenceNo:  strings.TrimSpace(cn.ReferenceNo),
+		Reason:       strings.TrimSpace(cn.Reason),
+		ReceiptURL:   baseURL + "/ebill/" + url.PathEscape(o.OrderID),
+		HelpURL:      baseURL + "/contact",
+		ReturnsURL:   baseURL + "/policies/shipping-return-policy",
+	}
+	var buf bytes.Buffer
+	if err := creditNoteTpl.Execute(&buf, data); err != nil {
+		return "", "", err
+	}
+	return fmt.Sprintf("Credit Note %s for Order #%s", cnID, orderID), buf.String(), nil
+}
+
+// RenderExchangeEmail builds the English subject and sanitized HTML for an Exchange completion email.
+func (m *MessagingService) RenderExchangeEmail(o domain.Order, ex domain.ExchangeRecord, cn *domain.CreditNote) (string, string, error) {
+	orderID := formatOrderDisplayID(o.OrderID)
+	exID := formatOrderDisplayID(ex.ID)
+	baseURL := m.webBaseURL()
+
+	retLines := make([]string, 0, len(ex.ReturnedItems))
+	for _, it := range ex.ReturnedItems {
+		line := fmt.Sprintf("%s", firstNonEmpty(it.Name, it.ItemID))
+		if it.Size != "" {
+			line += fmt.Sprintf(" (Size: %s)", it.Size)
+		}
+		line += fmt.Sprintf(" x%d", it.Quantity)
+		retLines = append(retLines, line)
+	}
+	repLines := make([]string, 0, len(ex.ReplacementItems))
+	for _, it := range ex.ReplacementItems {
+		line := fmt.Sprintf("%s", firstNonEmpty(it.Name, it.ItemID))
+		if it.Size != "" {
+			line += fmt.Sprintf(" (Size: %s)", it.Size)
+		}
+		line += fmt.Sprintf(" x%d", it.Quantity)
+		repLines = append(repLines, line)
+	}
+
+	settleLabel, settleAmt, cnID := "", "", ""
+	if ex.PriceDifference > 0 {
+		settleLabel = "Additional Balance Paid"
+		settleAmt = formatLKR(ex.PriceDifference)
+	} else if ex.PriceDifference < 0 {
+		settleLabel = "Refund / Credit Issued"
+		if cn != nil {
+			settleLabel = formatRefundMethodLabel(cn.RefundMethod)
+			cnID = formatOrderDisplayID(cn.ID)
+		}
+		settleAmt = formatLKR(-ex.PriceDifference)
+	}
+
+	data := exchangeEmailData{
+		ExchangeID:       exID,
+		OrderID:          orderID,
+		CustomerName:     resolveCustomerName(o.Customer),
+		ReturnedSummary:  retLines,
+		ReplacedSummary:  repLines,
+		ReturnTotal:      formatLKR(ex.ReturnTotal),
+		ReplacementTotal: formatLKR(ex.ReplacementTotal),
+		SettlementLabel:  settleLabel,
+		SettlementAmount: settleAmt,
+		CreditNoteID:     cnID,
+		ReceiptURL:       baseURL + "/ebill/" + url.PathEscape(o.OrderID),
+		HelpURL:          baseURL + "/contact",
+		ReturnsURL:       baseURL + "/policies/shipping-return-policy",
+	}
+	var buf bytes.Buffer
+	if err := exchangeTpl.Execute(&buf, data); err != nil {
+		return "", "", err
+	}
+	return fmt.Sprintf("Exchange %s Processed for Order #%s", exID, orderID), buf.String(), nil
 }
 
 // SendOrderStatusEmail sends the rendered English status update email to the customer.

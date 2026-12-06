@@ -349,8 +349,8 @@ func TestNotificationDeduplicationAcrossConcurrentSends(t *testing.T) {
 	msg.emailEndpoint = emailSrv.URL
 
 	checkoutSvc := NewWebCheckoutService(cfg, orderRepo, catalogRepo, settingsRepo, notifRepo, nil, msg, nil)
-	orderSvc := NewOrderService(orderRepo, settingsRepo, msg)
-	posSvc := NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, msg, nil)
+	orderSvc := NewOrderService(orderRepo, settingsRepo, notifRepo, msg)
+	posSvc := NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, notifRepo, msg, nil)
 
 	// 1. Concurrent order confirmation calls (e.g. AddWebOrder + TriggerCODNotifications race) -> 1 SMS + 1 Email
 	var wg sync.WaitGroup
@@ -436,5 +436,122 @@ func TestNotificationDeduplicationAcrossConcurrentSends(t *testing.T) {
 	}
 	if smsCalls.Load() != 6 {
 		t.Fatalf("expected 6 total SMS calls, got %d", smsCalls.Load())
+	}
+}
+
+func TestLifecycleMessagingBuildersAndRenderers(t *testing.T) {
+	msg := NewMessagingService(config.Config{WebBaseURL: "https://neverbe.lk"}, nil)
+	order := domain.Order{
+		OrderID:        "ORD-1001",
+		Courier:        "Domex",
+		TrackingNumber: "DMX778899",
+		Total:          8500,
+		PaidAmount:     8500,
+		RefundedAmount: 0,
+		CancelReason:   "Customer requested cancellation",
+		Customer: &domain.Customer{
+			Name:  "Kasun Perera",
+			Email: "kasun@example.com",
+			Phone: "0771234567",
+		},
+	}
+
+	statuses := []string{"PROCESSING", "SHIPPED", "DELIVERED", "COMPLETED", "CANCELLED", "REFUSED (RTO)", "RETURNED"}
+	for _, st := range statuses {
+		sms := BuildOrderStatusSMS(order, st)
+		if sms == "" || !strings.Contains(sms, "ORD-1001") {
+			t.Fatalf("status %s SMS invalid: %q", st, sms)
+		}
+		if st == "SHIPPED" && (!strings.Contains(sms, "Domex") || !strings.Contains(sms, "DMX778899")) {
+			t.Fatalf("SHIPPED SMS missing courier/tracking: %q", sms)
+		}
+		if st == "CANCELLED" && !strings.Contains(sms, "refund") {
+			t.Fatalf("paid CANCELLED SMS should mention refund: %q", sms)
+		}
+		subj, html, err := msg.RenderOrderStatusEmail(order, st)
+		if err != nil {
+			t.Fatalf("RenderOrderStatusEmail(%s) failed: %v", st, err)
+		}
+		if subj == "" || !strings.Contains(html, "ORD-1001") {
+			t.Fatalf("RenderOrderStatusEmail(%s) missing order ref in html", st)
+		}
+	}
+
+	// Unpaid cancelled order SMS should not mention refund
+	unpaidOrder := order
+	unpaidOrder.PaidAmount = 0
+	unpaidCancelSMS := BuildOrderStatusSMS(unpaidOrder, "CANCELLED")
+	if strings.Contains(unpaidCancelSMS, "refund") {
+		t.Fatalf("unpaid CANCELLED SMS should not mention refund: %q", unpaidCancelSMS)
+	}
+
+	// Credit Note SMS & Email (BANK_TRANSFER & STORE_CREDIT)
+	bankCN := domain.CreditNote{
+		ID:           "CRN00001",
+		OrderID:      "ORD-1001",
+		Amount:       3500,
+		RefundMethod: domain.RefundMethodBankTransfer,
+		ReferenceNo:  "BNK-99",
+		Reason:       "Size mismatch",
+	}
+	bankSMS := BuildCreditNoteSMS(order, bankCN)
+	if !strings.Contains(bankSMS, "CRN00001") || !strings.Contains(bankSMS, "Bank Transfer") {
+		t.Fatalf("bank CN SMS invalid: %q", bankSMS)
+	}
+	cnSubj, cnHTML, err := msg.RenderCreditNoteEmail(order, bankCN)
+	if err != nil || !strings.Contains(cnSubj, "CRN00001") || !strings.Contains(cnHTML, "Bank Transfer") {
+		t.Fatalf("RenderCreditNoteEmail bank failed: subj=%q err=%v", cnSubj, err)
+	}
+
+	storeCN := domain.CreditNote{
+		ID:           "CRN00002",
+		OrderID:      "ORD-1001",
+		Amount:       1500,
+		RefundMethod: domain.RefundMethodStoreCredit,
+	}
+	storeSMS := BuildCreditNoteSMS(order, storeCN)
+	if !strings.Contains(storeSMS, "Store Credit CRN00002") {
+		t.Fatalf("store credit CN SMS invalid: %q", storeSMS)
+	}
+	scSubj, scHTML, err := msg.RenderCreditNoteEmail(order, storeCN)
+	if err != nil || !strings.Contains(scSubj, "CRN00002") || !strings.Contains(scHTML, "Store Credit") {
+		t.Fatalf("RenderCreditNoteEmail store credit failed: subj=%q err=%v", scSubj, err)
+	}
+
+	// Exchange SMS & Email (positive top-up and negative credit)
+	posEx := domain.ExchangeRecord{
+		ID:               "EXG00001",
+		OriginalOrderID:  "ORD-1001",
+		ReturnTotal:      4000,
+		ReplacementTotal: 5500,
+		PriceDifference:  1500,
+		ReturnedItems:    []domain.ExchangeItem{{Name: "Sneaker A", Size: "42", Quantity: 1}},
+		ReplacementItems: []domain.ExchangeItem{{Name: "Sneaker B", Size: "43", Quantity: 1}},
+	}
+	posSMS := BuildExchangeSMS(order, posEx, nil, "https://neverbe.lk/ebill/ORD-1001")
+	if !strings.Contains(posSMS, "EXG00001") || !strings.Contains(posSMS, "Balance paid: LKR 1500.00") {
+		t.Fatalf("positive exchange SMS invalid: %q", posSMS)
+	}
+	exSubj, exHTML, err := msg.RenderExchangeEmail(order, posEx, nil)
+	if err != nil || !strings.Contains(exSubj, "EXG00001") || !strings.Contains(exHTML, "Additional Balance Paid") {
+		t.Fatalf("RenderExchangeEmail positive failed: subj=%q err=%v", exSubj, err)
+	}
+
+	negEx := domain.ExchangeRecord{
+		ID:               "EXG00002",
+		OriginalOrderID:  "ORD-1001",
+		ReturnTotal:      5000,
+		ReplacementTotal: 3500,
+		PriceDifference:  -1500,
+		ReturnedItems:    []domain.ExchangeItem{{Name: "Sneaker B", Size: "43", Quantity: 1}},
+		ReplacementItems: []domain.ExchangeItem{{Name: "Sneaker A", Size: "42", Quantity: 1}},
+	}
+	negSMS := BuildExchangeSMS(order, negEx, &storeCN, "https://neverbe.lk/ebill/ORD-1001")
+	if !strings.Contains(negSMS, "EXG00002") || !strings.Contains(negSMS, "CRN00002") {
+		t.Fatalf("negative exchange SMS invalid: %q", negSMS)
+	}
+	negSubj, negHTML, err := msg.RenderExchangeEmail(order, negEx, &storeCN)
+	if err != nil || !strings.Contains(negSubj, "EXG00002") || !strings.Contains(negHTML, "CRN00002") {
+		t.Fatalf("RenderExchangeEmail negative failed: subj=%q err=%v", negSubj, err)
 	}
 }

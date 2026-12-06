@@ -73,8 +73,8 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	adminSvc := service.NewAdminService(adminRepo, settingsRepo, msgSvc)
 	settingsSvc := service.NewSettingsService(settingsRepo, catalogRepo, r2)
 	invSvc := service.NewInventoryService(invRepo)
-	posSvc := service.NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, msgSvc, r2)
-	orderSvc := service.NewOrderService(orderRepo, settingsRepo, msgSvc)
+	posSvc := service.NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, notifRepo, msgSvc, r2)
+	orderSvc := service.NewOrderService(orderRepo, settingsRepo, notifRepo, msgSvc)
 	mktSvc := service.NewMarketingService(mktRepo, catalogRepo, r2)
 	finSvc := service.NewFinanceService(finRepo, r2)
 	analyticsSvc := service.NewAnalyticsService(cfg, analyticsRepo, catalogRepo)
@@ -281,7 +281,7 @@ func registerERPRoutes(
 			}
 		}
 
-		// ERP Orders & Exchanges
+		// ERP Orders, Lifecycle Actions, Returns, Credit Notes & Exchanges
 		ordersGroup := erpGroup.Group("/orders")
 		{
 			ordersGroup.GET("", middleware.RequirePermission(db, "view_orders"), orders.ListOrders)
@@ -294,6 +294,20 @@ func registerERPRoutes(
 			ordersGroup.PATCH("/:orderId/items", middleware.RequirePermission(db, "update_orders"), orders.UpdateOrderItems)
 			ordersGroup.GET("/:orderId/tracking", middleware.RequirePermission(db, "view_orders"), orders.GetOrderTracking)
 			ordersGroup.PATCH("/:orderId/tracking", middleware.RequirePermission(db, "update_orders"), orders.UpdateOrderTracking)
+
+			// Explicit industry-standard lifecycle endpoints
+			ordersGroup.POST("/:orderId/confirm", middleware.RequirePermission(db, "update_orders"), orders.ConfirmOrder)
+			ordersGroup.POST("/:orderId/ship", middleware.RequirePermission(db, "update_orders"), orders.ShipOrder)
+			ordersGroup.POST("/:orderId/deliver", middleware.RequirePermission(db, "update_orders"), orders.DeliverOrder)
+			ordersGroup.POST("/:orderId/complete", middleware.RequirePermission(db, "update_orders"), orders.CompleteOrder)
+			ordersGroup.POST("/:orderId/payments", middleware.RequirePermission(db, "update_orders"), orders.RecordPayment)
+			ordersGroup.POST("/:orderId/cancel", middleware.RequirePermission(db, "update_orders"), orders.CancelOrder)
+			ordersGroup.POST("/:orderId/returns", middleware.RequirePermission(db, "update_orders"), orders.ProcessReturn)
+			ordersGroup.POST("/:orderId/exchanges", middleware.RequirePermission(db, "update_orders"), orders.ProcessExchange)
+			ordersGroup.GET("/:orderId/returns", middleware.RequirePermission(db, "view_orders"), orders.ListOrderReturns)
+			ordersGroup.GET("/:orderId/credit-notes", middleware.RequirePermission(db, "view_orders"), orders.ListOrderCreditNotes)
+			ordersGroup.GET("/:orderId/returnable", middleware.RequirePermission(db, "view_orders"), orders.GetReturnableSummary)
+
 			ordersGroup.GET("/:orderId/exchanges", middleware.RequirePermission(db, "view_orders"), orders.ListOrderExchanges)
 			ordersGroup.GET("/:orderId/notifications", middleware.RequirePermission(db, "view_communications"), comms.ListOrderNotifications)
 			ordersGroup.POST("/:orderId/notifications", middleware.RequirePermission(db, "send_custom_notifications"), comms.SendOrderNotification)
@@ -492,6 +506,8 @@ func registerPOSRoutes(
 		posGroup.GET("/orders/processing-count", notifHandler.ProcessingOrdersCount)
 		posGroup.GET("/orders/today-count", middleware.RequirePermission(db, "access_pos"), pos.TodayOrdersCount)
 		posGroup.GET("/orders/:orderId", middleware.RequirePermission(db, "view_pos_orders"), pos.GetOrder)
+		posGroup.POST("/orders/:orderId/return", middleware.RequireAnyPermission(db, "process_pos_exchange", "update_orders"), pos.ProcessReturn)
+		posGroup.POST("/orders/:orderId/void", middleware.RequireAnyPermission(db, "process_pos_exchange", "update_orders"), pos.VoidOrder)
 
 		posGroup.GET("/exchange", middleware.RequirePermission(db, "process_pos_exchange"), pos.GetExchange)
 		posGroup.POST("/exchange", middleware.RequirePermission(db, "process_pos_exchange"), pos.ProcessExchange)

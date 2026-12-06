@@ -45,7 +45,7 @@ func TestConnectAndSchema(t *testing.T) {
 		t.Fatalf("count schema tables: %v", err)
 	}
 
-	if tableCount != 45 {
-		t.Fatalf("expected 45 tables in test database, got %d", tableCount)
+	if tableCount != 48 {
+		t.Fatalf("expected 48 tables in test database, got %d", tableCount)
 	}
 }

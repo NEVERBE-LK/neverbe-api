@@ -26,12 +26,13 @@ const posExchangeMaxWorkingDays = 14
 
 var colomboLoc = time.FixedZone("Asia/Colombo", 5*3600+30*60)
 
-// POSService encapsulates Point-of-Sale catalog, cart, order, exchange, e-bill SMS, and petty cash workflows.
+// POSService encapsulates Point-of-Sale catalog, cart, order, exchange, return, void, e-bill SMS, and petty cash workflows.
 type POSService struct {
 	orderRepo    *repository.OrderRepository
 	invRepo      *repository.InventoryRepository
 	catalogRepo  *repository.CatalogRepository
 	settingsRepo *repository.SettingsRepository
+	notifRepo    *repository.NotificationRepository
 	msg          *MessagingService
 	r2           *storage.R2Client
 }
@@ -42,6 +43,7 @@ func NewPOSService(
 	invRepo *repository.InventoryRepository,
 	catalogRepo *repository.CatalogRepository,
 	settingsRepo *repository.SettingsRepository,
+	notifRepo *repository.NotificationRepository,
 	msg *MessagingService,
 	r2 *storage.R2Client,
 ) *POSService {
@@ -50,6 +52,7 @@ func NewPOSService(
 		invRepo:      invRepo,
 		catalogRepo:  catalogRepo,
 		settingsRepo: settingsRepo,
+		notifRepo:    notifRepo,
 		msg:          msg,
 		r2:           r2,
 	}
@@ -315,7 +318,7 @@ func (s *POSService) GetOrderByID(ctx context.Context, orderID string) (*domain.
 	return order, nil
 }
 
-// ==================== POS Exchanges ====================
+// ==================== POS Exchanges, Returns & Same-Day Voids ====================
 
 // ExchangeRequest mirrors the frontend POS exchange POST payload.
 type ExchangeRequest struct {
@@ -325,7 +328,13 @@ type ExchangeRequest struct {
 	ReplacementItems []domain.ExchangeItem `json:"replacementItems"`
 	PaymentMethod    string                `json:"paymentMethod"`
 	PaymentReceived  float64               `json:"paymentReceived"`
+	RefundMethod     string                `json:"refundMethod"`
+	BankAccountID    string                `json:"bankAccountId"`
+	ReferenceNo      string                `json:"referenceNo"`
 	Notes            string                `json:"notes"`
+	OverrideWindow   bool                  `json:"overrideWindow"`
+	OverrideReason   string                `json:"overrideReason"`
+	SendNotification bool                  `json:"sendNotification"`
 }
 
 func (s *POSService) CheckExchangeEligibility(ctx context.Context, orderID, stockID string) (map[string]any, error) {
@@ -340,11 +349,11 @@ func (s *POSService) CheckExchangeEligibility(ctx context.Context, orderID, stoc
 		return nil, apperror.Internal("Failed to look up order for exchange", err)
 	}
 
-	if !strings.EqualFold(order.From, "Store") {
+	if !domain.IsStoreOrder(order.From) {
 		return map[string]any{
 			"eligible": false,
 			"order":    order,
-			"reason":   "Only in-store POS orders are eligible for exchange",
+			"reason":   "Only in-store POS orders are eligible for POS exchange (Website orders can be exchanged in ERP)",
 		}, nil
 	}
 	if stockID != "" && order.StockID != "" && order.StockID != stockID {
@@ -354,11 +363,12 @@ func (s *POSService) CheckExchangeEligibility(ctx context.Context, orderID, stoc
 			"reason":   "Order belongs to a different store location",
 		}, nil
 	}
-	if strings.EqualFold(order.Status, "Cancelled") {
+	normStatus := domain.NormalizeOrderStatus(order.Status)
+	if normStatus != domain.OrderStatusCompleted {
 		return map[string]any{
 			"eligible": false,
 			"order":    order,
-			"reason":   "Cancelled orders cannot be exchanged",
+			"reason":   fmt.Sprintf("Orders in status %s cannot be exchanged", order.Status),
 		}, nil
 	}
 
@@ -371,39 +381,23 @@ func (s *POSService) CheckExchangeEligibility(ctx context.Context, orderID, stoc
 	if daysRemaining < 0 {
 		daysRemaining = 0
 	}
-	if workingDays > posExchangeMaxWorkingDays {
-		return map[string]any{
-			"eligible":           false,
-			"order":              order,
-			"reason":             fmt.Sprintf("Exchange period has expired (%d working days since purchase; limit is %d working days)", workingDays, posExchangeMaxWorkingDays),
-			"workingDaysElapsed": workingDays,
-			"daysRemaining":      0,
-		}, nil
-	}
 
+	remainingMap, err := s.orderRepo.GetOrderReturnableSummary(ctx, order.OrderID)
+	if err != nil {
+		return nil, apperror.Internal("Failed to compute remaining exchangeable quantities", err)
+	}
 	existingExchanges, err := s.orderRepo.ListExchanges(ctx, "", order.OrderID, 50)
 	if err != nil {
 		return nil, apperror.Internal("Failed to check prior exchanges", err)
 	}
-
-	returnedCounts := make(map[string]int)
-	for _, ex := range existingExchanges {
-		if strings.EqualFold(ex.Status, "CANCELLED") {
-			continue
-		}
-		for _, r := range ex.ReturnedItems {
-			key := exchangeItemKey(r.ItemID, r.VariantID, r.Size)
-			returnedCounts[key] += r.Quantity
-		}
-	}
+	existingReturns, _ := s.orderRepo.ListOrderReturns(ctx, order.OrderID)
 
 	updatedOrder := *order
 	availableItems := make([]domain.OrderItem, len(order.Items))
 	anyExchangeable := false
 	for i, it := range order.Items {
 		copyItem := it
-		alreadyReturned := returnedCounts[exchangeItemKey(it.ItemID, it.VariantID, it.Size)]
-		availQty := it.Quantity - alreadyReturned
+		availQty := remainingMap[exchangeItemKey(it.ItemID, it.VariantID, it.Size)]
 		if availQty < 0 {
 			availQty = 0
 		}
@@ -415,47 +409,76 @@ func (s *POSService) CheckExchangeEligibility(ctx context.Context, orderID, stoc
 	}
 	updatedOrder.Items = availableItems
 
+	if workingDays > posExchangeMaxWorkingDays {
+		return map[string]any{
+			"eligible":            false,
+			"windowExpired":       true,
+			"order":               &updatedOrder,
+			"reason":              fmt.Sprintf("Exchange period has expired (%d working days since purchase; limit is %d working days)", workingDays, posExchangeMaxWorkingDays),
+			"workingDaysElapsed":  workingDays,
+			"daysRemaining":       0,
+			"remainingQuantities": remainingMap,
+			"existingExchanges":   existingExchanges,
+			"existingReturns":     existingReturns,
+		}, nil
+	}
+
 	if !anyExchangeable {
 		return map[string]any{
-			"eligible":           false,
-			"order":              &updatedOrder,
-			"reason":             "All items in this order have already been exchanged",
-			"workingDaysElapsed": workingDays,
-			"daysRemaining":      daysRemaining,
-			"existingExchanges":  existingExchanges,
+			"eligible":            false,
+			"order":               &updatedOrder,
+			"reason":              "All items in this order have already been exchanged or returned",
+			"workingDaysElapsed":  workingDays,
+			"daysRemaining":       daysRemaining,
+			"remainingQuantities": remainingMap,
+			"existingExchanges":   existingExchanges,
+			"existingReturns":     existingReturns,
 		}, nil
 	}
 
 	return map[string]any{
-		"eligible":           true,
-		"order":              &updatedOrder,
-		"workingDaysElapsed": workingDays,
-		"daysRemaining":      daysRemaining,
-		"existingExchanges":  existingExchanges,
+		"eligible":            true,
+		"order":               &updatedOrder,
+		"workingDaysElapsed":  workingDays,
+		"daysRemaining":       daysRemaining,
+		"remainingQuantities": remainingMap,
+		"existingExchanges":   existingExchanges,
+		"existingReturns":     existingReturns,
 	}, nil
 }
 
-func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, actorRef, actorName string) (*domain.ExchangeRecord, error) {
+func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, actor domain.OrderActor) (*domain.ExchangeRecord, *domain.CreditNote, error) {
 	if err := s.requireRepos(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(req.ReturnedItems) == 0 {
-		return nil, apperror.BadRequest("At least one returned item is required")
+		return nil, nil, apperror.BadRequest("At least one returned item is required")
 	}
 
 	elig, err := s.CheckExchangeEligibility(ctx, req.OriginalOrderID, req.StockID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if ok, _ := elig["eligible"].(bool); !ok {
-		reason, _ := elig["reason"].(string)
-		if reason == "" {
-			reason = "Order is not eligible for exchange"
+	eligible, _ := elig["eligible"].(bool)
+	windowExpired, _ := elig["windowExpired"].(bool)
+	if !eligible {
+		if windowExpired && req.OverrideWindow && strings.TrimSpace(req.OverrideReason) != "" {
+			if !isManagerOrAdminRole(actor.Role) {
+				return nil, nil, apperror.Forbidden("Only an Admin or Manager can override the 14-working-day exchange window")
+			}
+		} else {
+			reason, _ := elig["reason"].(string)
+			if reason == "" {
+				reason = "Order is not eligible for exchange"
+			}
+			return nil, nil, apperror.BadRequest(reason)
 		}
-		return nil, apperror.BadRequest(reason)
 	}
 
-	order := elig["order"].(*domain.Order)
+	order, _ := elig["order"].(*domain.Order)
+	if order == nil {
+		return nil, nil, apperror.NotFound("Order not found")
+	}
 	maxByKey := make(map[string]int, len(order.Items))
 	for _, it := range order.Items {
 		maxByKey[exchangeItemKey(it.ItemID, it.VariantID, it.Size)] = it.MaxQuantity
@@ -466,12 +489,12 @@ func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, a
 	for idx := range req.ReturnedItems {
 		ret := &req.ReturnedItems[idx]
 		if ret.Quantity <= 0 {
-			return nil, apperror.BadRequest("Returned quantity must be positive")
+			return nil, nil, apperror.BadRequest("Returned quantity must be positive")
 		}
 		key := exchangeItemKey(ret.ItemID, ret.VariantID, ret.Size)
 		requestedReturnQty[key] += ret.Quantity
 		if requestedReturnQty[key] > maxByKey[key] {
-			return nil, apperror.BadRequest(fmt.Sprintf("Returned quantity exceeds remaining exchangeable quantity for %s", ret.Name))
+			return nil, nil, apperror.BadRequest(fmt.Sprintf("Returned quantity exceeds remaining exchangeable quantity for %s", ret.Name))
 		}
 		unitNet := ret.Price - ret.Discount
 		if unitNet < 0 {
@@ -483,7 +506,7 @@ func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, a
 	var replacementTotal float64
 	for _, rep := range req.ReplacementItems {
 		if rep.Quantity <= 0 {
-			return nil, apperror.BadRequest("Replacement quantity must be positive")
+			return nil, nil, apperror.BadRequest("Replacement quantity must be positive")
 		}
 		unitNet := rep.Price - rep.Discount
 		if unitNet < 0 {
@@ -494,42 +517,26 @@ func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, a
 
 	priceDiff := math.Round((replacementTotal-returnTotal)*100) / 100
 	var refundGiven, creditIssued float64
+	refundMethod := strings.TrimSpace(req.RefundMethod)
 	if priceDiff < 0 {
-		refundGiven = math.Abs(priceDiff)
-		creditIssued = refundGiven
+		absDiff := math.Abs(priceDiff)
+		if refundMethod == "" {
+			refundMethod = domain.RefundMethodStoreCredit
+		}
+		refundMethod = domain.NormalizeRefundMethod(refundMethod)
+		if refundMethod == domain.RefundMethodStoreCredit {
+			creditIssued = absDiff
+		} else {
+			refundGiven = absDiff
+		}
 	}
 
-	updatedOrderItems := make([]domain.OrderItem, 0, len(order.Items)+len(req.ReplacementItems))
-	for _, orig := range order.Items {
-		key := exchangeItemKey(orig.ItemID, orig.VariantID, orig.Size)
-		retQty := requestedReturnQty[key]
-		if retQty >= orig.Quantity {
-			continue
+	notes := strings.TrimSpace(req.Notes)
+	if req.OverrideWindow && strings.TrimSpace(req.OverrideReason) != "" {
+		if notes != "" {
+			notes += " | "
 		}
-		if retQty > 0 {
-			orig.Quantity -= retQty
-		}
-		updatedOrderItems = append(updatedOrderItems, orig)
-	}
-	for _, rep := range req.ReplacementItems {
-		updatedOrderItems = append(updatedOrderItems, domain.OrderItem{
-			ItemID:      rep.ItemID,
-			VariantID:   rep.VariantID,
-			Name:        rep.Name,
-			VariantName: rep.VariantName,
-			Size:        rep.Size,
-			Quantity:    rep.Quantity,
-			Price:       rep.Price,
-			BuyingPrice: rep.BuyingPrice,
-			Discount:    rep.Discount,
-			Thumbnail:   rep.Thumbnail,
-			ItemType:    rep.ItemType,
-		})
-	}
-
-	newOrderTotal := order.Total + priceDiff
-	if newOrderTotal < 0 {
-		newOrderTotal = 0
+		notes += "Window Override: " + strings.TrimSpace(req.OverrideReason)
 	}
 
 	rec := domain.ExchangeRecord{
@@ -544,17 +551,135 @@ func (s *POSService) ProcessExchange(ctx context.Context, req ExchangeRequest, a
 		PaymentMethod:    req.PaymentMethod,
 		PaymentReceived:  req.PaymentReceived,
 		RefundGiven:      refundGiven,
+		RefundMethod:     refundMethod,
+		BankAccountID:    req.BankAccountID,
+		ReferenceNo:      req.ReferenceNo,
 		Status:           "COMPLETED",
-		ProcessedBy:      actorRef,
-		ProcessedByName:  actorName,
-		Notes:            req.Notes,
+		ProcessedBy:      actor.Ref,
+		ProcessedByName:  actor.Name,
+		Notes:            notes,
 	}
 
-	saved, err := s.orderRepo.ProcessExchangeTx(ctx, order.OrderID, rec, updatedOrderItems, newOrderTotal)
+	saved, cn, err := s.orderRepo.ProcessExchangeTx(ctx, order.OrderID, rec, actor)
 	if err != nil {
-		return nil, apperror.Internal("Failed to process exchange", err)
+		return nil, nil, classifyOrderRepoError(err, "Failed to process exchange")
 	}
-	return saved, nil
+
+	if s.notifRepo != nil {
+		msg := fmt.Sprintf("POS Exchange %s processed on order #%s by %s.", saved.ID, strings.ToUpper(order.OrderID), firstNonEmpty(actor.Name, actor.Ref, "Cashier"))
+		if cn != nil {
+			msg += fmt.Sprintf(" Credit Note %s (%s).", cn.ID, formatLKR(cn.Amount))
+		}
+		_ = s.notifRepo.CreateERPNotification(context.Background(), "EXCHANGE", "POS Exchange Processed", msg, map[string]any{
+			"orderId": order.OrderID, "exchangeId": saved.ID, "creditNoteId": creditNoteIDOrEmpty(cn),
+		})
+	}
+	if req.SendNotification && s.msg != nil {
+		go s.dispatchPOSExchangeSMS(order.OrderID, *saved, cn)
+	}
+	return saved, cn, nil
+}
+
+func (s *POSService) dispatchPOSExchangeSMS(orderRef string, ex domain.ExchangeRecord, cn *domain.CreditNote) {
+	if s.msg == nil || s.orderRepo == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	order, err := s.orderRepo.FindOrderByRef(ctx, orderRef, false, "")
+	if err != nil || order.Customer == nil {
+		return
+	}
+	phone := FormatPhoneForSMS(firstNonEmpty(order.Customer.Phone, order.Customer.ShippingPhone))
+	if phone == "" {
+		return
+	}
+	ebillURL := strings.TrimRight(s.msg.webBaseURL(), "/") + "/ebill/" + order.OrderID
+	body := BuildExchangeSMS(*order, ex, cn, ebillURL)
+	msgHash := sha256Hex("EXCHANGE_SMS|" + ex.ID + "|" + phone)
+	dedupeKey := repository.NotificationDedupeKey("EXCHANGE_SMS", order.OrderID, ex.ID, phone)
+	if claimRef, claimed, err := s.orderRepo.ClaimNotification(ctx, order.OrderID, "EXCHANGE_SMS", phone, body, msgHash, dedupeKey); err == nil && claimed {
+		finalCtx, finalCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.msg.SendSMS(ctx, phone, body); err != nil {
+			_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "FAILED", "")
+		} else {
+			_ = s.orderRepo.FinalizeNotificationClaim(finalCtx, claimRef, "SENT", body)
+		}
+		finalCancel()
+	}
+}
+
+// ProcessPOSReturn processes an in-store Customer Return + Credit Note (`RET` + `CRN`) from POS.
+func (s *POSService) ProcessPOSReturn(ctx context.Context, orderID string, req ProcessReturnRequest, actor domain.OrderActor) (*domain.Order, *domain.OrderReturn, *domain.CreditNote, error) {
+	if err := s.requireRepos(); err != nil {
+		return nil, nil, nil, err
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return nil, nil, nil, apperror.BadRequest("Return reason is required")
+	}
+	updated, ret, cn, err := s.orderRepo.ProcessReturnTx(ctx, orderID, repository.ProcessReturnInput{
+		ReturnType:    "CUSTOMER_RETURN",
+		Reason:        req.Reason,
+		Notes:         req.Notes,
+		StockID:       req.StockID,
+		Items:         req.Items,
+		RefundAmount:  req.RefundAmount,
+		RefundMethod:  req.RefundMethod,
+		BankAccountID: req.BankAccountID,
+		ReferenceNo:   req.ReferenceNo,
+	}, actor)
+	if err != nil {
+		return nil, nil, nil, classifyOrderRepoError(err, "Failed to process POS return")
+	}
+	if s.notifRepo != nil {
+		msg := fmt.Sprintf("POS Return %s processed on order #%s by %s (Restocked: %d, Damaged: %d).", ret.ID, strings.ToUpper(updated.OrderID), firstNonEmpty(actor.Name, actor.Ref, "Staff"), ret.RestockedQty, ret.DamagedQty)
+		if cn != nil {
+			msg += fmt.Sprintf(" Credit Note %s (%s).", cn.ID, formatLKR(cn.Amount))
+		}
+		_ = s.notifRepo.CreateERPNotification(context.Background(), "RETURN", "POS Return Processed", msg, map[string]any{
+			"orderId": updated.OrderID, "returnId": ret.ID, "creditNoteId": creditNoteIDOrEmpty(cn),
+		})
+	}
+	return updated, ret, cn, nil
+}
+
+// VoidPOSOrder voids a same-day Store POS invoice (Manager/Admin only, restores stock, issues Credit Note).
+func (s *POSService) VoidPOSOrder(ctx context.Context, orderID string, req CancelOrderRequest, actor domain.OrderActor) (*domain.Order, *domain.CreditNote, error) {
+	if err := s.requireRepos(); err != nil {
+		return nil, nil, err
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		return nil, nil, apperror.BadRequest("Void reason is required")
+	}
+	if !isManagerOrAdminRole(actor.Role) {
+		return nil, nil, apperror.Forbidden("Only an Admin or Manager can void a same-day POS invoice")
+	}
+	restock := true
+	if req.Restock != nil {
+		restock = *req.Restock
+	}
+	updated, cn, err := s.orderRepo.CancelOrderTx(ctx, orderID, repository.CancelOrderInput{
+		Reason:        req.Reason,
+		Notes:         req.Notes,
+		Restock:       restock,
+		RefundMethod:  req.RefundMethod,
+		BankAccountID: req.BankAccountID,
+		ReferenceNo:   req.ReferenceNo,
+		IsVoid:        true,
+	}, actor)
+	if err != nil {
+		return nil, nil, classifyOrderRepoError(err, "Failed to void POS order")
+	}
+	if s.notifRepo != nil {
+		msg := fmt.Sprintf("POS Order #%s was voided by %s (Reason: %s).", strings.ToUpper(updated.OrderID), firstNonEmpty(actor.Name, actor.Ref, "Manager"), req.Reason)
+		if cn != nil {
+			msg += fmt.Sprintf(" Credit Note %s (%s).", cn.ID, formatLKR(cn.Amount))
+		}
+		_ = s.notifRepo.CreateERPNotification(context.Background(), "ORDER_ALERT", "POS Order Voided", msg, map[string]any{
+			"orderId": updated.OrderID, "isVoid": true, "creditNoteId": creditNoteIDOrEmpty(cn),
+		})
+	}
+	return updated, cn, nil
 }
 
 func (s *POSService) ListExchanges(ctx context.Context, stockID string, limit int) ([]domain.ExchangeRecord, error) {

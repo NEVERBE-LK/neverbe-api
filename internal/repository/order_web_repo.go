@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -27,13 +28,15 @@ func (r *OrderRepository) FindOrdersByUserRef(ctx context.Context, userRef strin
 	rows, err := r.db.QueryContext(
 		ctx,
 		`SELECT o.id, o.ref, o.user_ref, COALESCE(o.payment_id,''), o.payment_status, COALESCE(o.payment_method,''), COALESCE(o.payment_method_ref,''),
-		        o.total, o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee, o.status,
+		        o.total, o.paid_amount, o.refunded_amount, o.net_total, o.invoice_locked,
+		        o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee, o.status,
 		        COALESCE(o.source_from,''), COALESCE(o.source_name,''), COALESCE(o.store_name,''), COALESCE(o.stock_ref,''),
 		        o.customer_ref, o.customer_name, o.customer_email, o.customer_phone, o.customer_address, o.customer_city, o.customer_zip,
-		        o.shipping_name, o.shipping_phone, o.shipping_address, o.shipping_city, o.shipping_zip,
+		        o.shipping_name, o.shipping_phone, o.shipping_address, o.shipping_city, o.shipping_zip, o.delivery_instructions,
 		        COALESCE(o.coupon_code,''), COALESCE(o.applied_coupon_ref,''), COALESCE(o.applied_promotion_ref,''), o.applied_promotion_refs,
 		        COALESCE(o.coupon_discount,0), COALESCE(o.promotion_discount,0), o.exchange_refs,
 		        COALESCE(o.tracking_number,''), COALESCE(o.courier,''), o.estimated_delivery,
+		        o.shipped_at, o.delivered_at, o.completed_at, o.cancelled_at, COALESCE(o.cancel_reason,''), COALESCE(o.cancellation_notes,''),
 		        o.restocked, o.restocked_at, COALESCE(o.return_reason,''), COALESCE(o.return_notes,''),
 		        COALESCE(o.risk_status,''), o.ipqs_fraud_score, COALESCE(o.ipqs_risk_level,''), COALESCE(o.ipqs_line_type,''), o.ipqs_reasons,
 		        o.delivery_fee_prepaid, COALESCE(o.delivery_fee_txn_id,''), o.created_at, o.updated_at
@@ -54,20 +57,23 @@ func (r *OrderRepository) FindOrdersByUserRef(ctx context.Context, userRef strin
 		var internalID uint64
 		var o domain.Order
 		var uRef, custRef, custName, custEmail, custPhone, custAddr, custCity, custZip sql.NullString
-		var shipName, shipPhone, shipAddr, shipCity, shipZip sql.NullString
+		var shipName, shipPhone, shipAddr, shipCity, shipZip, deliveryInstr sql.NullString
 		var appPromoIDsRaw, exRefsRaw, ipqsReasonsRaw []byte
 		var ipqsScore sql.NullFloat64
-		var estDeliv, restockedAt, crAt, upAt sql.NullTime
+		var estDeliv, shippedAt, deliveredAt, completedAt, cancelledAt, restockedAt, crAt, upAt sql.NullTime
+		var invoiceLockedInt int
 
 		if err := rows.Scan(
 			&internalID, &o.OrderID, &uRef, &o.PaymentID, &o.PaymentStatus, &o.PaymentMethod, &o.PaymentMethodID,
-			&o.Total, &o.Discount, &o.ShippingFee, &o.TransactionFeeCharge, &o.Fee, &o.Status,
+			&o.Total, &o.PaidAmount, &o.RefundedAmount, &o.NetTotal, &invoiceLockedInt,
+			&o.Discount, &o.ShippingFee, &o.TransactionFeeCharge, &o.Fee, &o.Status,
 			&o.From, &o.SourceName, &o.StoreName, &o.StockID,
 			&custRef, &custName, &custEmail, &custPhone, &custAddr, &custCity, &custZip,
-			&shipName, &shipPhone, &shipAddr, &shipCity, &shipZip,
+			&shipName, &shipPhone, &shipAddr, &shipCity, &shipZip, &deliveryInstr,
 			&o.CouponCode, &o.AppliedCouponID, &o.AppliedPromotionID, &appPromoIDsRaw,
 			&o.CouponDiscount, &o.PromotionDiscount, &exRefsRaw,
 			&o.TrackingNumber, &o.Courier, &estDeliv,
+			&shippedAt, &deliveredAt, &completedAt, &cancelledAt, &o.CancelReason, &o.CancellationNotes,
 			&o.Restocked, &restockedAt, &o.ReturnReason, &o.ReturnNotes,
 			&o.RiskStatus, &ipqsScore, &o.IPQSRiskLevel, &o.IPQSLineType, &ipqsReasonsRaw,
 			&o.DeliveryFeePrepaid, &o.DeliveryFeeTxnID, &crAt, &upAt,
@@ -75,6 +81,8 @@ func (r *OrderRepository) FindOrdersByUserRef(ctx context.Context, userRef strin
 			return nil, err
 		}
 		o.ID = o.OrderID
+		o.InvoiceLocked = invoiceLockedInt == 1
+		o.DeliveryInstructions = nullStringValue(deliveryInstr)
 		if uRef.Valid {
 			v := uRef.String
 			o.UserID = &v
@@ -84,9 +92,14 @@ func (r *OrderRepository) FindOrdersByUserRef(ctx context.Context, userRef strin
 		unmarshalJSONSlice(exRefsRaw, &o.ExchangeIDs)
 		unmarshalJSONSlice(ipqsReasonsRaw, &o.IPQSReasons)
 		o.EstimatedDelivery = formatTime(estDeliv)
+		o.ShippedAt = formatTime(shippedAt)
+		o.DeliveredAt = formatTime(deliveredAt)
+		o.CompletedAt = formatTime(completedAt)
+		o.CancelledAt = formatTime(cancelledAt)
 		o.RestockedAt = formatTime(restockedAt)
 		o.CreatedAt = formatTime(crAt)
 		o.UpdatedAt = formatTime(upAt)
+		domain.ComputeOrderFinancials(&o)
 
 		if custName.Valid || custPhone.Valid || custEmail.Valid || custAddr.Valid {
 			o.Customer = &domain.Customer{
@@ -191,24 +204,33 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 		promoRefsJSON := marshalJSONOrNull(o.AppliedPromotionIDs)
 		ipqsReasonsJSON := marshalJSONOrNull(o.IPQSReasons)
 
+		paidAmount := 0.0
+		invoiceLocked := 0
+		if strings.EqualFold(payStatus, domain.PaymentStatusPaid) {
+			paidAmount = round2Money(o.Total)
+			invoiceLocked = 1
+		}
+
 		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO orders (
 			    ref, user_id, user_ref, payment_id, payment_status, payment_method, payment_method_ref,
-			    total, discount, shipping_fee, transaction_fee_charge, fee, status,
+			    total, paid_amount, refunded_amount, net_total, invoice_locked,
+			    discount, shipping_fee, transaction_fee_charge, fee, status,
 			    source_from, source_name, store_name, stock_id, stock_ref,
 			    customer_ref, customer_name, customer_email, customer_phone, customer_address, customer_city, customer_zip,
-			    shipping_name, shipping_phone, shipping_address, shipping_city, shipping_zip,
+			    shipping_name, shipping_phone, shipping_address, shipping_city, shipping_zip, delivery_instructions,
 			    coupon_code, applied_coupon_ref, applied_promotion_ref, applied_promotion_refs,
 			    coupon_discount, promotion_discount,
 			    risk_status, ipqs_fraud_score, ipqs_risk_level, ipqs_line_type, ipqs_reasons,
 			    delivery_fee_prepaid, delivery_fee_txn_id, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			o.OrderID, uID, emptyToNull(uRef), emptyToNull(o.PaymentID), payStatus, emptyToNull(o.PaymentMethod), emptyToNull(o.PaymentMethodID),
-			o.Total, o.Discount, o.ShippingFee, o.TransactionFeeCharge, o.Fee, status,
+			round2Money(o.Total), paidAmount, round2Money(o.Total), invoiceLocked,
+			round2Money(o.Discount), round2Money(o.ShippingFee), round2Money(o.TransactionFeeCharge), round2Money(o.Fee), status,
 			srcName, storeName, stockID, emptyToNull(o.StockID),
 			cRef, cName, cEmail, cPhone, cAddr, cCity, cZip,
-			sName, sPhone, sAddr, sCity, sZip,
+			sName, sPhone, sAddr, sCity, sZip, emptyToNull(o.DeliveryInstructions),
 			emptyToNull(o.CouponCode), emptyToNull(o.AppliedCouponID), emptyToNull(o.AppliedPromotionID), promoRefsJSON,
 			o.CouponDiscount, o.PromotionDiscount,
 			emptyToNull(o.RiskStatus), floatPtrToAny(o.IPQSFraudScore), emptyToNull(o.IPQSRiskLevel), emptyToNull(o.IPQSLineType), ipqsReasonsJSON,
@@ -233,7 +255,24 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			}
 		}
 
-		if _, err := tx.ExecContext(ctx, `INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)`, orderInternalID, status, now); err != nil {
+		sysActor := domain.OrderActor{Ref: uRef, Name: "Website Checkout", Role: "Customer"}
+		if paidAmount > 0 {
+			if err := appendOrderPaymentTx(ctx, tx, uint64(orderInternalID), o.OrderID, domain.OrderPayment{
+				ID:              o.PaymentID,
+				PaymentType:     "SALE",
+				PaymentMethod:   o.PaymentMethod,
+				PaymentMethodID: o.PaymentMethodID,
+				Amount:          paidAmount,
+			}, sysActor, now); err != nil {
+				return err
+			}
+		}
+
+		if err := appendOrderHistoryTx(
+			ctx, tx, uint64(orderInternalID), "", status, payStatus, "CREATED",
+			sysActor, "", fmt.Sprintf("Website order placed (%s)", o.PaymentMethod),
+			map[string]any{"source": "Website", "sourceName": srcName, "paymentMethod": o.PaymentMethod, "total": o.Total}, now,
+		); err != nil {
 			return err
 		}
 
@@ -270,12 +309,14 @@ func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, pa
 	newlyPaid := false
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var internalID uint64
-		var curStatus, curPayStatus string
+		var curStatus, curPayStatus, payMethod, payMethodRef string
+		var total, curPaid float64
 		if err := tx.QueryRowContext(
 			ctx,
-			`SELECT id, status, COALESCE(payment_status, '') FROM orders WHERE ref = ? FOR UPDATE`,
+			`SELECT id, status, COALESCE(payment_status, ''), COALESCE(payment_method,''), COALESCE(payment_method_ref,''), total, paid_amount
+			 FROM orders WHERE ref = ? FOR UPDATE`,
 			orderRef,
-		).Scan(&internalID, &curStatus, &curPayStatus); err != nil {
+		).Scan(&internalID, &curStatus, &curPayStatus, &payMethod, &payMethodRef, &total, &curPaid); err != nil {
 			return err
 		}
 		alreadyPaid := strings.EqualFold(curPayStatus, "Paid")
@@ -283,23 +324,59 @@ func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, pa
 			newlyPaid = true
 		}
 		// Never downgrade an already-Paid order back to Failed on out-of-order webhooks.
-		nextPayStatus := paymentStatus
-		if alreadyPaid && !strings.EqualFold(paymentStatus, "Paid") {
+		nextPayStatus := domain.NormalizePaymentStatus(paymentStatus)
+		if alreadyPaid && !strings.EqualFold(nextPayStatus, "Paid") {
 			nextPayStatus = curPayStatus
 		}
 		newStatus := curStatus
 		if strings.EqualFold(nextPayStatus, "Paid") && strings.EqualFold(curStatus, "Pending") {
-			newStatus = "Processing"
+			newStatus = domain.OrderStatusProcessing
 		}
+		newPaid := curPaid
+		invoiceLocked := 0
+		if strings.EqualFold(nextPayStatus, "Paid") {
+			if newPaid < total {
+				newPaid = round2Money(total)
+			}
+			invoiceLocked = 1
+		}
+
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE orders SET payment_id = COALESCE(NULLIF(?,''), payment_id), payment_status = ?, status = ?, updated_at = ? WHERE id = ?`,
-			paymentID, nextPayStatus, newStatus, now, internalID,
+			`UPDATE orders SET payment_id = COALESCE(NULLIF(?,''), payment_id), payment_status = ?, paid_amount = ?, invoice_locked = GREATEST(invoice_locked, ?), status = ?, updated_at = ? WHERE id = ?`,
+			paymentID, nextPayStatus, newPaid, invoiceLocked, newStatus, now, internalID,
 		); err != nil {
 			return err
 		}
-		if !strings.EqualFold(newStatus, curStatus) {
-			_, _ = tx.ExecContext(ctx, `INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)`, internalID, newStatus, now)
+
+		ipgActor := domain.OrderActor{Name: "Payment Gateway", Role: "System"}
+		if newlyPaid {
+			delta := round2Money(total - curPaid)
+			if delta <= 0 {
+				delta = round2Money(total)
+			}
+			if err := appendOrderPaymentTx(ctx, tx, internalID, orderRef, domain.OrderPayment{
+				ID:              paymentID,
+				PaymentType:     "SALE",
+				PaymentMethod:   payMethod,
+				PaymentMethodID: payMethodRef,
+				Amount:          delta,
+				ReferenceID:     paymentID,
+				Notes:           "Online IPG payment confirmed",
+			}, ipgActor, now); err != nil {
+				return err
+			}
+			_ = appendOrderHistoryTx(
+				ctx, tx, internalID, curStatus, newStatus, nextPayStatus, "PAYMENT_RECORDED",
+				ipgActor, "", "Online payment confirmed via payment gateway",
+				map[string]any{"paymentId": paymentID, "amount": delta, "paymentMethod": payMethod}, now,
+			)
+		} else if !strings.EqualFold(nextPayStatus, curPayStatus) || !strings.EqualFold(newStatus, curStatus) {
+			action := "STATUS_CHANGE"
+			if strings.EqualFold(nextPayStatus, "Failed") {
+				action = "PAYMENT_FAILED"
+			}
+			_ = appendOrderHistoryTx(ctx, tx, internalID, curStatus, newStatus, nextPayStatus, action, ipgActor, "", "Gateway callback received", map[string]any{"paymentId": paymentID}, now)
 		}
 		return nil
 	})
@@ -313,24 +390,70 @@ func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, pa
 // MarkDeliveryFeePrepaidTx marks high-risk COD prepaid delivery fee as paid and returns
 // (order, newlyPrepaid, err) so repeated webhooks do not emit duplicate notifications.
 func (r *OrderRepository) MarkDeliveryFeePrepaidTx(ctx context.Context, orderRef, paymentID string) (*domain.Order, bool, error) {
+	now := time.Now().UTC()
 	newlyPrepaid := false
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var internalID uint64
 		var wasPrepaid bool
+		var curStatus, curPayStatus string
+		var total, shippingFee, curPaid float64
 		if err := tx.QueryRowContext(
 			ctx,
-			`SELECT id, delivery_fee_prepaid FROM orders WHERE ref = ? FOR UPDATE`,
+			`SELECT id, delivery_fee_prepaid, status, payment_status, total, shipping_fee, paid_amount
+			 FROM orders WHERE ref = ? FOR UPDATE`,
 			orderRef,
-		).Scan(&internalID, &wasPrepaid); err != nil {
+		).Scan(&internalID, &wasPrepaid, &curStatus, &curPayStatus, &total, &shippingFee, &curPaid); err != nil {
 			return err
 		}
 		newlyPrepaid = !wasPrepaid
+
+		newStatus := curStatus
+		if strings.EqualFold(curStatus, domain.OrderStatusPending) {
+			newStatus = domain.OrderStatusProcessing
+		}
+		newPaid := curPaid
+		newPayStatus := curPayStatus
+		if newlyPrepaid && shippingFee > 0 {
+			newPaid = round2Money(curPaid + shippingFee)
+			if newPaid+0.005 >= total {
+				newPayStatus = domain.PaymentStatusPaid
+			} else if newPaid > 0 {
+				newPayStatus = domain.PaymentStatusPartiallyPaid
+			}
+		}
+
 		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE orders SET delivery_fee_prepaid = 1, delivery_fee_txn_id = COALESCE(NULLIF(?,''), delivery_fee_txn_id), updated_at = UTC_TIMESTAMP(3) WHERE id = ?`,
-			paymentID, internalID,
+			`UPDATE orders SET
+			    delivery_fee_prepaid = 1,
+			    delivery_fee_txn_id = COALESCE(NULLIF(?,''), delivery_fee_txn_id),
+			    paid_amount = ?,
+			    payment_status = ?,
+			    status = ?,
+			    updated_at = ?
+			 WHERE id = ?`,
+			paymentID, newPaid, newPayStatus, newStatus, now, internalID,
 		); err != nil {
 			return err
+		}
+
+		if newlyPrepaid {
+			ipgActor := domain.OrderActor{Name: "Payment Gateway", Role: "System"}
+			if shippingFee > 0 {
+				_ = appendOrderPaymentTx(ctx, tx, internalID, orderRef, domain.OrderPayment{
+					ID:            paymentID,
+					PaymentType:   "DELIVERY_FEE",
+					PaymentMethod: "PayHere (Delivery Fee)",
+					Amount:        round2Money(shippingFee),
+					ReferenceID:   paymentID,
+					Notes:         "Prepaid delivery fee collected for high-risk COD order",
+				}, ipgActor, now)
+			}
+			_ = appendOrderHistoryTx(
+				ctx, tx, internalID, curStatus, newStatus, newPayStatus, "PAYMENT_RECORDED",
+				ipgActor, "", "Prepaid COD delivery fee verified; order moved to Processing",
+				map[string]any{"deliveryFeeTxnId": paymentID, "amount": shippingFee}, now,
+			)
 		}
 		return nil
 	})

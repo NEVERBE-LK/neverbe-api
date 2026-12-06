@@ -262,10 +262,15 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		return nil, apperror.Internal("Online stock location not configured", nil)
 	}
 	o.StockID = stockRef
-	o.From = "Website"
+	rawFrom := strings.TrimSpace(o.From)
 	if o.SourceName == "" {
-		o.SourceName = "Website"
+		if rawFrom != "" && !strings.EqualFold(rawFrom, "Website") {
+			o.SourceName = rawFrom
+		} else {
+			o.SourceName = "Website"
+		}
 	}
+	o.From = "Website"
 	if o.StoreName == "" {
 		o.StoreName = "Online Store"
 	}
@@ -463,6 +468,18 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		trackingUser = "guest"
 	}
 
+	// Set canonical initial lifecycle status based on payment/risk state:
+	// - Paid or verified normal COD -> Processing (ready to pick/pack)
+	// - Unpaid IPG or High-Risk COD awaiting prepaid delivery fee -> Pending
+	payLowerPre := strings.ToLower(strings.TrimSpace(o.PaymentStatus))
+	isPaidPre := payLowerPre == "paid" || payLowerPre == "completed"
+	isHighRiskPendingPre := isCOD && strings.EqualFold(o.RiskStatus, "HIGH_RISK") && !o.DeliveryFeePrepaid
+	if isPaidPre || (isCOD && !isHighRiskPendingPre) {
+		o.Status = domain.OrderStatusProcessing
+	} else {
+		o.Status = domain.OrderStatusPending
+	}
+
 	created, err := s.orderRepo.CreateWebsiteOrderTx(ctx, o, trackingUser)
 	if err != nil {
 		return nil, apperror.Internal("Failed to create website order", err)
@@ -526,6 +543,10 @@ func (s *WebCheckoutService) HandlePaymentSuccess(ctx context.Context, orderID, 
 		if newlyPaid {
 			s.notifyNewOrder(updated, true, false)
 		}
+	} else if strings.EqualFold(status, "Failed") && s.notifRepo != nil {
+		_ = s.notifRepo.CreateERPNotification(ctx, "PAYMENT_ALERT", "Online Payment Failed",
+			fmt.Sprintf("IPG payment attempt failed for order #%s (Ref: %s).", strings.ToUpper(updated.OrderID), paymentID),
+			map[string]any{"orderId": updated.OrderID, "paymentStatus": updated.PaymentStatus, "paymentId": paymentID})
 	}
 	return nil
 }

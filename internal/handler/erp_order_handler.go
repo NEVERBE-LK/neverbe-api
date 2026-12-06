@@ -64,20 +64,31 @@ func (h *ERPOrderHandler) ListOrders(c *gin.Context) {
 	})
 }
 
+// orderActorFromContext extracts a typed OrderActor from JWT auth claims on the request.
+func orderActorFromContext(c *gin.Context) domain.OrderActor {
+	claims := middleware.GetClaims(c)
+	if claims == nil {
+		return domain.OrderActor{}
+	}
+	name := strings.TrimSpace(claims.Username)
+	if name == "" {
+		name = strings.TrimSpace(claims.Email)
+	}
+	return domain.OrderActor{
+		UserID: claims.UserID,
+		Ref:    claims.UserRef,
+		Name:   name,
+		Role:   claims.Role,
+	}
+}
+
 func (h *ERPOrderHandler) CreateOrder(c *gin.Context) {
 	var o domain.Order
 	if err := httputil.BindPayload(c, &o); err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	claims := middleware.GetClaims(c)
-	var actorID uint64
-	var actorRef string
-	if claims != nil {
-		actorID = claims.UserID
-		actorRef = claims.UserRef
-	}
-	if _, err := h.svc.CreateOrder(c.Request.Context(), o, actorID, actorRef); err != nil {
+	if _, err := h.svc.CreateOrder(c.Request.Context(), o, orderActorFromContext(c)); err != nil {
 		response.HandleError(c, err)
 		return
 	}
@@ -103,7 +114,7 @@ func (h *ERPOrderHandler) UpdateOrder(c *gin.Context) {
 		response.HandleError(c, apperror.BadRequest("Missing required fields"))
 		return
 	}
-	if err := h.svc.UpdateOrder(c.Request.Context(), c.Param("orderId"), payload); err != nil {
+	if err := h.svc.UpdateOrder(c.Request.Context(), c.Param("orderId"), payload, orderActorFromContext(c)); err != nil {
 		response.HandleError(c, err)
 		return
 	}
@@ -112,21 +123,23 @@ func (h *ERPOrderHandler) UpdateOrder(c *gin.Context) {
 
 func (h *ERPOrderHandler) UpdateOrderCustomer(c *gin.Context) {
 	var body struct {
-		Customer *domain.Customer `json:"customer"`
+		Customer             *domain.Customer `json:"customer"`
+		DeliveryInstructions *string          `json:"deliveryInstructions"`
 	}
 	if err := httputil.BindPayload(c, &body); err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	if body.Customer == nil {
+	if body.Customer == nil && body.DeliveryInstructions == nil {
 		response.HandleError(c, apperror.BadRequest("Customer data is required"))
 		return
 	}
-	if err := h.svc.UpdateOrder(c.Request.Context(), c.Param("orderId"), service.UpdateOrderPayload{Customer: body.Customer}); err != nil {
+	updated, err := h.svc.UpdateOrderCustomer(c.Request.Context(), c.Param("orderId"), body.Customer, body.DeliveryInstructions, orderActorFromContext(c))
+	if err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order customer info updated successfully"})
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order customer info updated successfully", "order": updated})
 }
 
 func (h *ERPOrderHandler) UpdateOrderItems(c *gin.Context) {
@@ -145,17 +158,12 @@ func (h *ERPOrderHandler) UpdateOrderItems(c *gin.Context) {
 		response.HandleError(c, apperror.BadRequest("Items array is required"))
 		return
 	}
-	if err := h.svc.UpdateOrder(c.Request.Context(), c.Param("orderId"), service.UpdateOrderPayload{
-		Items:       body.Items,
-		Total:       body.Total,
-		Discount:    body.Discount,
-		ShippingFee: body.ShippingFee,
-		Fee:         body.Fee,
-	}); err != nil {
+	updated, err := h.svc.UpdateOrderItems(c.Request.Context(), c.Param("orderId"), body.Items, body.ShippingFee, body.Discount, orderActorFromContext(c))
+	if err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order items updated successfully"})
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order items updated successfully", "order": updated})
 }
 
 func (h *ERPOrderHandler) GetOrderTracking(c *gin.Context) {
@@ -200,11 +208,160 @@ func (h *ERPOrderHandler) UpdateOrderTracking(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	if err := h.svc.UpdateOrder(c.Request.Context(), c.Param("orderId"), body); err != nil {
+	if err := h.svc.UpdateOrder(c.Request.Context(), c.Param("orderId"), body, orderActorFromContext(c)); err != nil {
 		response.HandleError(c, err)
 		return
 	}
 	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order tracking info updated successfully"})
+}
+
+// ==================== Explicit Order Lifecycle Endpoints ====================
+
+func (h *ERPOrderHandler) ConfirmOrder(c *gin.Context) {
+	var req service.ConfirmOrderInput
+	_ = httputil.BindPayload(c, &req)
+	updated, err := h.svc.ConfirmOrder(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order confirmed for processing", "order": updated})
+}
+
+func (h *ERPOrderHandler) ShipOrder(c *gin.Context) {
+	var req service.ShipOrderInput
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, err := h.svc.ShipOrder(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order dispatched & marked Shipped", "order": updated})
+}
+
+func (h *ERPOrderHandler) DeliverOrder(c *gin.Context) {
+	var req service.DeliverOrderInput
+	_ = httputil.BindPayload(c, &req)
+	updated, err := h.svc.DeliverOrder(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order marked Delivered", "order": updated})
+}
+
+func (h *ERPOrderHandler) CompleteOrder(c *gin.Context) {
+	var req service.CompleteOrderInput
+	_ = httputil.BindPayload(c, &req)
+	updated, err := h.svc.CompleteOrder(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order marked Completed", "order": updated})
+}
+
+func (h *ERPOrderHandler) RecordPayment(c *gin.Context) {
+	var req service.RecordPaymentRequest
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, err := h.svc.RecordPayment(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Payment recorded successfully", "order": updated})
+}
+
+func (h *ERPOrderHandler) CancelOrder(c *gin.Context) {
+	var req service.CancelOrderRequest
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, cn, err := h.svc.CancelOrder(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{
+		"success":    true,
+		"message":    "Order cancelled successfully",
+		"order":      updated,
+		"creditNote": cn,
+	})
+}
+
+func (h *ERPOrderHandler) ProcessReturn(c *gin.Context) {
+	var req service.ProcessReturnRequest
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, ret, cn, err := h.svc.ProcessReturn(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{
+		"success":    true,
+		"message":    "Return processed successfully",
+		"order":      updated,
+		"return":     ret,
+		"creditNote": cn,
+	})
+}
+
+func (h *ERPOrderHandler) ProcessExchange(c *gin.Context) {
+	var req service.ProcessOrderExchangeRequest
+	if err := httputil.BindPayload(c, &req); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	updated, ex, cn, err := h.svc.ProcessOrderExchange(c.Request.Context(), c.Param("orderId"), req, orderActorFromContext(c))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{
+		"success":    true,
+		"message":    "Exchange processed successfully",
+		"order":      updated,
+		"exchange":   ex,
+		"creditNote": cn,
+	})
+}
+
+func (h *ERPOrderHandler) ListOrderReturns(c *gin.Context) {
+	list, err := h.svc.ListOrderReturns(c.Request.Context(), c.Param("orderId"))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, list)
+}
+
+func (h *ERPOrderHandler) ListOrderCreditNotes(c *gin.Context) {
+	list, err := h.svc.ListOrderCreditNotes(c.Request.Context(), c.Param("orderId"))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, list)
+}
+
+func (h *ERPOrderHandler) GetReturnableSummary(c *gin.Context) {
+	res, err := h.svc.GetReturnableSummary(c.Request.Context(), c.Param("orderId"))
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, res)
 }
 
 func (h *ERPOrderHandler) ListOrderExchanges(c *gin.Context) {

@@ -37,8 +37,12 @@ type YearlySalesPerformance struct {
 type OrderStatusDistribution struct {
 	Pending    int `json:"pending"`
 	Processing int `json:"processing"`
+	Shipped    int `json:"shipped"`
+	Delivered  int `json:"delivered"`
 	Completed  int `json:"completed"`
 	Cancelled  int `json:"cancelled"`
+	Returned   int `json:"returned"`
+	RefusedRTO int `json:"refusedRto"`
 }
 
 // ProfitMargins holds margin percentages and average order value.
@@ -70,6 +74,7 @@ type LowStockAlertItem struct {
 // RecentOrderItem summarizes a recent order for the dashboard table.
 type RecentOrderItem struct {
 	OrderID        string  `json:"orderId"`
+	Status         string  `json:"status,omitempty"`
 	PaymentStatus  string  `json:"paymentStatus"`
 	CustomerName   string  `json:"customerName"`
 	GrossAmount    float64 `json:"grossAmount"`

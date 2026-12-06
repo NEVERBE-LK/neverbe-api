@@ -56,8 +56,9 @@ func (r *OrderRepository) FindOrdersPaginated(ctx context.Context, f OrderFilter
 		args = append(args, strings.ToUpper(strings.TrimSpace(f.PaymentStatus)))
 	}
 	if f.From != "" && !strings.EqualFold(f.From, "ALL") {
+		normFrom := strings.ToLower(domain.NormalizeOrderSource(f.From))
 		where += " AND LOWER(COALESCE(o.source_from,'')) = ?"
-		args = append(args, strings.ToLower(strings.TrimSpace(f.From)))
+		args = append(args, normFrom)
 	}
 	if f.StockID != "" {
 		where += " AND COALESCE(o.stock_ref,'') = ?"
@@ -83,13 +84,15 @@ func (r *OrderRepository) FindOrdersPaginated(ctx context.Context, f OrderFilter
 	rows, err := r.db.QueryContext(
 		ctx,
 		`SELECT o.id, o.ref, o.user_ref, COALESCE(o.payment_id,''), o.payment_status, COALESCE(o.payment_method,''), COALESCE(o.payment_method_ref,''),
-		        o.total, o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee, o.status,
+		        o.total, o.paid_amount, o.refunded_amount, o.net_total, o.invoice_locked,
+		        o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee, o.status,
 		        COALESCE(o.source_from,''), COALESCE(o.source_name,''), COALESCE(o.store_name,''), COALESCE(o.stock_ref,''),
 		        o.customer_ref, o.customer_name, o.customer_email, o.customer_phone, o.customer_address, o.customer_city, o.customer_zip,
-		        o.shipping_name, o.shipping_phone, o.shipping_address, o.shipping_city, o.shipping_zip,
+		        o.shipping_name, o.shipping_phone, o.shipping_address, o.shipping_city, o.shipping_zip, o.delivery_instructions,
 		        COALESCE(o.coupon_code,''), COALESCE(o.applied_coupon_ref,''), COALESCE(o.applied_promotion_ref,''), o.applied_promotion_refs,
 		        COALESCE(o.coupon_discount,0), COALESCE(o.promotion_discount,0), o.exchange_refs,
 		        COALESCE(o.tracking_number,''), COALESCE(o.courier,''), o.estimated_delivery,
+		        o.shipped_at, o.delivered_at, o.completed_at, o.cancelled_at, COALESCE(o.cancel_reason,''), COALESCE(o.cancellation_notes,''),
 		        o.restocked, o.restocked_at, COALESCE(o.return_reason,''), COALESCE(o.return_notes,''),
 		        COALESCE(o.risk_status,''), o.ipqs_fraud_score, COALESCE(o.ipqs_risk_level,''), COALESCE(o.ipqs_line_type,''), o.ipqs_reasons,
 		        o.delivery_fee_prepaid, COALESCE(o.delivery_fee_txn_id,''), o.created_at, o.updated_at
@@ -104,25 +107,29 @@ func (r *OrderRepository) FindOrdersPaginated(ctx context.Context, f OrderFilter
 	orders := make([]domain.Order, 0)
 	orderIDs := make([]uint64, 0)
 	idxMap := make(map[uint64]int)
+	nowUTC := time.Now().UTC()
 
 	for rows.Next() {
 		var internalID uint64
 		var o domain.Order
 		var uRef, custRef, custName, custEmail, custPhone, custAddr, custCity, custZip sql.NullString
-		var shipName, shipPhone, shipAddr, shipCity, shipZip sql.NullString
+		var shipName, shipPhone, shipAddr, shipCity, shipZip, deliveryInstr sql.NullString
 		var appPromoIDsRaw, exRefsRaw, ipqsReasonsRaw []byte
 		var ipqsScore sql.NullFloat64
-		var estDeliv, restockedAt, crAt, upAt sql.NullTime
+		var estDeliv, shippedAt, deliveredAt, completedAt, cancelledAt, restockedAt, crAt, upAt sql.NullTime
+		var invoiceLockedInt int
 
 		if err := rows.Scan(
 			&internalID, &o.OrderID, &uRef, &o.PaymentID, &o.PaymentStatus, &o.PaymentMethod, &o.PaymentMethodID,
-			&o.Total, &o.Discount, &o.ShippingFee, &o.TransactionFeeCharge, &o.Fee, &o.Status,
+			&o.Total, &o.PaidAmount, &o.RefundedAmount, &o.NetTotal, &invoiceLockedInt,
+			&o.Discount, &o.ShippingFee, &o.TransactionFeeCharge, &o.Fee, &o.Status,
 			&o.From, &o.SourceName, &o.StoreName, &o.StockID,
 			&custRef, &custName, &custEmail, &custPhone, &custAddr, &custCity, &custZip,
-			&shipName, &shipPhone, &shipAddr, &shipCity, &shipZip,
+			&shipName, &shipPhone, &shipAddr, &shipCity, &shipZip, &deliveryInstr,
 			&o.CouponCode, &o.AppliedCouponID, &o.AppliedPromotionID, &appPromoIDsRaw,
 			&o.CouponDiscount, &o.PromotionDiscount, &exRefsRaw,
 			&o.TrackingNumber, &o.Courier, &estDeliv,
+			&shippedAt, &deliveredAt, &completedAt, &cancelledAt, &o.CancelReason, &o.CancellationNotes,
 			&o.Restocked, &restockedAt, &o.ReturnReason, &o.ReturnNotes,
 			&o.RiskStatus, &ipqsScore, &o.IPQSRiskLevel, &o.IPQSLineType, &ipqsReasonsRaw,
 			&o.DeliveryFeePrepaid, &o.DeliveryFeeTxnID, &crAt, &upAt,
@@ -131,6 +138,8 @@ func (r *OrderRepository) FindOrdersPaginated(ctx context.Context, f OrderFilter
 		}
 
 		o.ID = o.OrderID
+		o.InvoiceLocked = invoiceLockedInt == 1
+		o.DeliveryInstructions = nullStringValue(deliveryInstr)
 		if uRef.Valid {
 			v := uRef.String
 			o.UserID = &v
@@ -140,12 +149,18 @@ func (r *OrderRepository) FindOrdersPaginated(ctx context.Context, f OrderFilter
 		unmarshalJSONSlice(exRefsRaw, &o.ExchangeIDs)
 		unmarshalJSONSlice(ipqsReasonsRaw, &o.IPQSReasons)
 		o.EstimatedDelivery = formatTime(estDeliv)
+		o.ShippedAt = formatTime(shippedAt)
+		o.DeliveredAt = formatTime(deliveredAt)
+		o.CompletedAt = formatTime(completedAt)
+		o.CancelledAt = formatTime(cancelledAt)
 		o.RestockedAt = formatTime(restockedAt)
 		o.CreatedAt = formatTime(crAt)
 		o.UpdatedAt = formatTime(upAt)
 		if crAt.Valid && time.Since(crAt.Time.UTC()) > 30*24*time.Hour {
 			o.Expired = true
 		}
+		domain.ComputeOrderFinancials(&o)
+		o.AllowedActions = domain.AllowedOrderActions(&o, nowUTC)
 
 		if custName.Valid || custPhone.Valid || custEmail.Valid || custAddr.Valid {
 			o.Customer = &domain.Customer{
@@ -226,8 +241,9 @@ func (r *OrderRepository) hydrateOrderChildren(ctx context.Context, orders []dom
 
 	payRows, err := r.db.QueryContext(
 		ctx,
-		`SELECT order_id, COALESCE(external_payment_id,''), COALESCE(payment_method,''), COALESCE(payment_method_ref,''),
-		        amount, COALESCE(card_number,''), COALESCE(reference_id,'')
+		`SELECT order_id, COALESCE(external_payment_id,''), COALESCE(payment_type,'SALE'), COALESCE(payment_method,''), COALESCE(payment_method_ref,''),
+		        amount, COALESCE(card_number,''), COALESCE(reference_id,''), COALESCE(bank_account_ref,''),
+		        COALESCE(notes,''), COALESCE(recorded_by,''), COALESCE(recorded_by_name,''), created_at
 		 FROM order_payments WHERE order_id IN (`+ph+`) ORDER BY id ASC`,
 		args...,
 	)
@@ -238,9 +254,15 @@ func (r *OrderRepository) hydrateOrderChildren(ctx context.Context, orders []dom
 	for payRows.Next() {
 		var oid uint64
 		var p domain.OrderPayment
-		if err := payRows.Scan(&oid, &p.ID, &p.PaymentMethod, &p.PaymentMethodID, &p.Amount, &p.CardNumber, &p.ReferenceID); err != nil {
+		var dt sql.NullTime
+		if err := payRows.Scan(
+			&oid, &p.ID, &p.PaymentType, &p.PaymentMethod, &p.PaymentMethodID,
+			&p.Amount, &p.CardNumber, &p.ReferenceID, &p.BankAccountID,
+			&p.Notes, &p.RecordedBy, &p.RecordedByName, &dt,
+		); err != nil {
 			return err
 		}
+		p.CreatedAt = formatTime(dt)
 		if idx, ok := idxMap[oid]; ok {
 			orders[idx].PaymentReceived = append(orders[idx].PaymentReceived, p)
 		}
@@ -558,7 +580,7 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 				st := strings.ToUpper(strings.TrimSpace(status))
 				rr := strings.ToUpper(strings.TrimSpace(retReason))
 				switch {
-				case st == "COMPLETED":
+				case st == "COMPLETED" || st == "DELIVERED":
 					successfulOrders++
 				case st == "REFUSED (RTO)" || st == "REFUSED" || rr == "REFUSED_COD_DELIVERY":
 					refusedCodCount++
@@ -568,7 +590,7 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 					returnedOrders++
 				case st == "CANCELLED" || st == "CANCELED":
 					cancelledOrders++
-				case st == "PENDING" || st == "PROCESSING":
+				case st == "PENDING" || st == "PROCESSING" || st == "SHIPPED":
 					pendingCodCount++
 				}
 			}

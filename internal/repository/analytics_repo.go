@@ -47,6 +47,9 @@ type OrderAnalyticsRow struct {
 	PaymentStatus        string
 	PaymentMethod        string
 	Total                float64
+	PaidAmount           float64
+	RefundedAmount       float64
+	NetTotal             float64
 	Discount             float64
 	ShippingFee          float64
 	TransactionFeeCharge float64
@@ -63,6 +66,28 @@ type OrderAnalyticsRow struct {
 	RestockedAt          sql.NullTime
 	CreatedAt            time.Time
 	Items                []OrderItemAnalyticsRow
+	ReturnAdjustments    []ReturnAnalyticsDelta
+	ExchangeAdjustments  []ExchangeAnalyticsDelta
+}
+
+// ReturnAnalyticsDelta captures financial & COGS impact of an immutable return on an order.
+type ReturnAnalyticsDelta struct {
+	OrderDBID         uint64
+	ReturnTotal       float64
+	RefundAmount      float64
+	RestockedCOGS     float64
+	ReturnedUnits     int
+}
+
+// ExchangeAnalyticsDelta captures financial & COGS impact of an immutable exchange on an order.
+type ExchangeAnalyticsDelta struct {
+	OrderDBID        uint64
+	ReturnTotal      float64
+	ReplacementTotal float64
+	PriceDifference  float64
+	RestockedCOGS    float64
+	ReplacementCOGS  float64
+	NetUnits         int
 }
 
 // ExpenseAnalyticsRow represents a financial ledger entry in range queries.
@@ -138,7 +163,7 @@ func (r *AnalyticsRepository) GetOrdersWithItemsInRange(
 	args := []any{startUTC, endUTC}
 
 	if !includeCancelled {
-		where += " AND UPPER(o.status) NOT IN ('CANCELLED', 'CANCELED', 'REFUNDED', 'RETURNED')"
+		where += " AND UPPER(o.status) NOT IN ('CANCELLED', 'CANCELED', 'REFUNDED', 'RETURNED', 'REFUSED (RTO)', 'REFUSED')"
 	}
 
 	pf := strings.TrimSpace(strings.ToUpper(paymentFilter))
@@ -146,7 +171,7 @@ func (r *AnalyticsRepository) GetOrdersWithItemsInRange(
 	case "", "ALL":
 		// no payment filter
 	case "PAID":
-		where += " AND UPPER(o.payment_status) IN ('PAID', 'SUCCESS', 'COMPLETED')"
+		where += " AND UPPER(o.payment_status) IN ('PAID', 'SUCCESS', 'COMPLETED', 'PARTIALLY REFUNDED')"
 	default:
 		where += " AND UPPER(o.payment_status) = ?"
 		args = append(args, pf)
@@ -172,7 +197,8 @@ func (r *AnalyticsRepository) queryOrdersWithWhere(
 	decryptCustomer bool,
 ) ([]OrderAnalyticsRow, error) {
 	q := `SELECT o.id, o.ref, o.payment_status, COALESCE(o.payment_method,''),
-		       o.total, o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee,
+		       o.total, o.paid_amount, o.refunded_amount, o.net_total,
+		       o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee,
 		       o.status, COALESCE(o.source_from,''), COALESCE(o.source_name,''),
 		       COALESCE(o.coupon_discount,0), COALESCE(o.promotion_discount,0),
 		       COALESCE(o.customer_name,''), COALESCE(o.customer_email,''), COALESCE(o.customer_phone,''),
@@ -197,7 +223,8 @@ func (r *AnalyticsRepository) queryOrdersWithWhere(
 		var restockedInt int
 		if err := rows.Scan(
 			&row.DBID, &row.Ref, &row.PaymentStatus, &row.PaymentMethod,
-			&row.Total, &row.Discount, &row.ShippingFee, &row.TransactionFeeCharge, &row.Fee,
+			&row.Total, &row.PaidAmount, &row.RefundedAmount, &row.NetTotal,
+			&row.Discount, &row.ShippingFee, &row.TransactionFeeCharge, &row.Fee,
 			&row.Status, &row.SourceFrom, &row.SourceName,
 			&row.CouponDiscount, &row.PromotionDiscount,
 			&row.CustomerName, &row.CustomerEmail, &row.CustomerPhone,
@@ -270,6 +297,55 @@ func (r *AnalyticsRepository) queryOrdersWithWhere(
 			return nil, err
 		}
 		_ = itemRows.Close()
+
+		// Hydrate immutable return adjustments for partial returns on active orders
+		retRows, err := r.db.QueryContext(
+			ctx,
+			`SELECT r.order_id, r.return_total, r.refund_amount,
+			        COALESCE(SUM(CASE WHEN ori.restocked = 1 THEN ori.buying_price * ori.quantity ELSE 0 END), 0),
+			        COALESCE(SUM(ori.quantity), 0)
+			 FROM order_returns r
+			 LEFT JOIN order_return_items ori ON ori.return_id = r.id
+			 WHERE r.order_id IN (`+placeholders(len(chunk))+`) AND UPPER(r.status) != 'CANCELLED'
+			 GROUP BY r.id`,
+			inArgs...,
+		)
+		if err == nil {
+			for retRows.Next() {
+				var d ReturnAnalyticsDelta
+				if retRows.Scan(&d.OrderDBID, &d.ReturnTotal, &d.RefundAmount, &d.RestockedCOGS, &d.ReturnedUnits) == nil {
+					if idx, ok := orderIndex[d.OrderDBID]; ok {
+						orders[idx].ReturnAdjustments = append(orders[idx].ReturnAdjustments, d)
+					}
+				}
+			}
+			_ = retRows.Close()
+		}
+
+		// Hydrate immutable exchange deltas for completed exchanges
+		exRows, err := r.db.QueryContext(
+			ctx,
+			`SELECT e.original_order_id, e.return_total, e.replacement_total, e.price_difference,
+			        COALESCE(SUM(CASE WHEN UPPER(ei.direction) = 'RETURNED' AND ei.restocked = 1 THEN ei.buying_price * ei.quantity ELSE 0 END), 0),
+			        COALESCE(SUM(CASE WHEN UPPER(ei.direction) = 'REPLACEMENT' THEN ei.buying_price * ei.quantity ELSE 0 END), 0),
+			        COALESCE(SUM(CASE WHEN UPPER(ei.direction) = 'REPLACEMENT' THEN ei.quantity ELSE -ei.quantity END), 0)
+			 FROM exchanges e
+			 LEFT JOIN exchange_items ei ON ei.exchange_id = e.id
+			 WHERE e.original_order_id IN (`+placeholders(len(chunk))+`) AND UPPER(e.status) = 'COMPLETED'
+			 GROUP BY e.id`,
+			inArgs...,
+		)
+		if err == nil {
+			for exRows.Next() {
+				var d ExchangeAnalyticsDelta
+				if exRows.Scan(&d.OrderDBID, &d.ReturnTotal, &d.ReplacementTotal, &d.PriceDifference, &d.RestockedCOGS, &d.ReplacementCOGS, &d.NetUnits) == nil {
+					if idx, ok := orderIndex[d.OrderDBID]; ok {
+						orders[idx].ExchangeAdjustments = append(orders[idx].ExchangeAdjustments, d)
+					}
+				}
+			}
+			_ = exRows.Close()
+		}
 	}
 
 	return orders, nil

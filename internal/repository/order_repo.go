@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -369,22 +370,25 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 	var o domain.Order
 	var uRef sql.NullString
 	var custRef, custName, custEmail, custPhone, custAddr, custCity, custZip sql.NullString
-	var shipName, shipPhone, shipAddr, shipCity, shipZip sql.NullString
+	var shipName, shipPhone, shipAddr, shipCity, shipZip, deliveryInstr sql.NullString
 	var appPromoIDsRaw, exRefsRaw, ipqsReasonsRaw []byte
 	var couponDisc, promoDisc float64
 	var ipqsScore sql.NullFloat64
-	var estDeliv, restockedAt, crAt, upAt sql.NullTime
+	var estDeliv, shippedAt, deliveredAt, completedAt, cancelledAt, restockedAt, crAt, upAt sql.NullTime
+	var invoiceLockedInt int
 
 	err := r.db.QueryRowContext(
 		ctx,
 		`SELECT o.id, o.ref, o.user_ref, COALESCE(o.payment_id,''), o.payment_status, COALESCE(o.payment_method,''), COALESCE(o.payment_method_ref,''),
-		        o.total, o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee, o.status,
+		        o.total, o.paid_amount, o.refunded_amount, o.net_total, o.invoice_locked,
+		        o.discount, o.shipping_fee, o.transaction_fee_charge, o.fee, o.status,
 		        COALESCE(o.source_from,''), COALESCE(o.source_name,''), COALESCE(o.store_name,''), COALESCE(o.stock_ref,''),
 		        o.customer_ref, o.customer_name, o.customer_email, o.customer_phone, o.customer_address, o.customer_city, o.customer_zip,
-		        o.shipping_name, o.shipping_phone, o.shipping_address, o.shipping_city, o.shipping_zip,
+		        o.shipping_name, o.shipping_phone, o.shipping_address, o.shipping_city, o.shipping_zip, o.delivery_instructions,
 		        COALESCE(o.coupon_code,''), COALESCE(o.applied_coupon_ref,''), COALESCE(o.applied_promotion_ref,''), o.applied_promotion_refs,
 		        COALESCE(o.coupon_discount,0), COALESCE(o.promotion_discount,0), o.exchange_refs,
 		        COALESCE(o.tracking_number,''), COALESCE(o.courier,''), o.estimated_delivery,
+		        o.shipped_at, o.delivered_at, o.completed_at, o.cancelled_at, COALESCE(o.cancel_reason,''), COALESCE(o.cancellation_notes,''),
 		        o.restocked, o.restocked_at, COALESCE(o.return_reason,''), COALESCE(o.return_notes,''),
 		        COALESCE(o.risk_status,''), o.ipqs_fraud_score, COALESCE(o.ipqs_risk_level,''), COALESCE(o.ipqs_line_type,''), o.ipqs_reasons,
 		        o.delivery_fee_prepaid, COALESCE(o.delivery_fee_txn_id,''), o.created_at, o.updated_at
@@ -392,13 +396,15 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 		args...,
 	).Scan(
 		&internalID, &o.OrderID, &uRef, &o.PaymentID, &o.PaymentStatus, &o.PaymentMethod, &o.PaymentMethodID,
-		&o.Total, &o.Discount, &o.ShippingFee, &o.TransactionFeeCharge, &o.Fee, &o.Status,
+		&o.Total, &o.PaidAmount, &o.RefundedAmount, &o.NetTotal, &invoiceLockedInt,
+		&o.Discount, &o.ShippingFee, &o.TransactionFeeCharge, &o.Fee, &o.Status,
 		&o.From, &o.SourceName, &o.StoreName, &o.StockID,
 		&custRef, &custName, &custEmail, &custPhone, &custAddr, &custCity, &custZip,
-		&shipName, &shipPhone, &shipAddr, &shipCity, &shipZip,
+		&shipName, &shipPhone, &shipAddr, &shipCity, &shipZip, &deliveryInstr,
 		&o.CouponCode, &o.AppliedCouponID, &o.AppliedPromotionID, &appPromoIDsRaw,
 		&couponDisc, &promoDisc, &exRefsRaw,
 		&o.TrackingNumber, &o.Courier, &estDeliv,
+		&shippedAt, &deliveredAt, &completedAt, &cancelledAt, &o.CancelReason, &o.CancellationNotes,
 		&o.Restocked, &restockedAt, &o.ReturnReason, &o.ReturnNotes,
 		&o.RiskStatus, &ipqsScore, &o.IPQSRiskLevel, &o.IPQSLineType, &ipqsReasonsRaw,
 		&o.DeliveryFeePrepaid, &o.DeliveryFeeTxnID, &crAt, &upAt,
@@ -407,6 +413,8 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 		return nil, err
 	}
 	o.ID = o.OrderID
+	o.InvoiceLocked = invoiceLockedInt == 1
+	o.DeliveryInstructions = nullStringValue(deliveryInstr)
 	if uRef.Valid {
 		v := uRef.String
 		o.UserID = &v
@@ -421,6 +429,10 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 	unmarshalJSONSlice(exRefsRaw, &o.ExchangeIDs)
 	unmarshalJSONSlice(ipqsReasonsRaw, &o.IPQSReasons)
 	o.EstimatedDelivery = formatTime(estDeliv)
+	o.ShippedAt = formatTime(shippedAt)
+	o.DeliveredAt = formatTime(deliveredAt)
+	o.CompletedAt = formatTime(completedAt)
+	o.CancelledAt = formatTime(cancelledAt)
 	o.RestockedAt = formatTime(restockedAt)
 	o.CreatedAt = formatTime(crAt)
 	o.UpdatedAt = formatTime(upAt)
@@ -472,7 +484,9 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 
 	payRows, err := r.db.QueryContext(
 		ctx,
-		`SELECT COALESCE(external_payment_id,''), COALESCE(payment_method,''), COALESCE(payment_method_ref,''), amount, COALESCE(card_number,''), COALESCE(reference_id,'')
+		`SELECT COALESCE(external_payment_id,''), COALESCE(payment_type,'SALE'), COALESCE(payment_method,''), COALESCE(payment_method_ref,''),
+		        amount, COALESCE(card_number,''), COALESCE(reference_id,''), COALESCE(bank_account_ref,''),
+		        COALESCE(notes,''), COALESCE(recorded_by,''), COALESCE(recorded_by_name,''), created_at
 		 FROM order_payments WHERE order_id = ? ORDER BY id ASC`,
 		internalID,
 	)
@@ -480,7 +494,13 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 		defer payRows.Close()
 		for payRows.Next() {
 			var p domain.OrderPayment
-			if payRows.Scan(&p.ID, &p.PaymentMethod, &p.PaymentMethodID, &p.Amount, &p.CardNumber, &p.ReferenceID) == nil {
+			var dt sql.NullTime
+			if payRows.Scan(
+				&p.ID, &p.PaymentType, &p.PaymentMethod, &p.PaymentMethodID,
+				&p.Amount, &p.CardNumber, &p.ReferenceID, &p.BankAccountID,
+				&p.Notes, &p.RecordedBy, &p.RecordedByName, &dt,
+			) == nil {
+				p.CreatedAt = formatTime(dt)
 				o.PaymentReceived = append(o.PaymentReceived, p)
 			}
 		}
@@ -488,20 +508,44 @@ func (r *OrderRepository) FindOrderByRef(ctx context.Context, orderRef string, s
 
 	histRows, err := r.db.QueryContext(
 		ctx,
-		`SELECT status, changed_at FROM order_status_history WHERE order_id = ? ORDER BY changed_at ASC, id ASC`,
+		`SELECT COALESCE(from_status,''), status, COALESCE(payment_status,''), COALESCE(action_type,'STATUS_CHANGE'),
+		        COALESCE(actor_ref,''), COALESCE(actor_name,''), COALESCE(actor_role,''),
+		        COALESCE(reason,''), COALESCE(notes,''), metadata, changed_at
+		 FROM order_status_history WHERE order_id = ? ORDER BY changed_at ASC, id ASC`,
 		internalID,
 	)
 	if err == nil {
 		defer histRows.Close()
 		for histRows.Next() {
 			var h domain.OrderStatusHistoryItem
+			var metaRaw []byte
 			var dt sql.NullTime
-			if histRows.Scan(&h.Status, &dt) == nil {
+			if histRows.Scan(
+				&h.FromStatus, &h.Status, &h.PaymentStatus, &h.ActionType,
+				&h.ActorRef, &h.ActorName, &h.ActorRole,
+				&h.Reason, &h.Notes, &metaRaw, &dt,
+			) == nil {
+				if len(metaRaw) > 0 && string(metaRaw) != "null" {
+					_ = json.Unmarshal(metaRaw, &h.Metadata)
+				}
 				h.Date = formatTime(dt)
 				o.StatusHistory = append(o.StatusHistory, h)
 			}
 		}
 	}
+
+	if rets, err := r.ListOrderReturns(ctx, o.OrderID); err == nil {
+		o.Returns = rets
+	}
+	if cns, err := r.ListOrderCreditNotes(ctx, o.OrderID); err == nil {
+		o.CreditNotes = cns
+	}
+	if exs, err := r.ListExchanges(ctx, "", o.OrderID, 50); err == nil {
+		o.Exchanges = exs
+	}
+
+	domain.ComputeOrderFinancials(&o)
+	o.AllowedActions = domain.AllowedOrderActions(&o, time.Now().UTC())
 
 	return &o, nil
 }
@@ -555,20 +599,40 @@ func (r *OrderRepository) CreatePOSOrder(ctx context.Context, o domain.Order, ca
 			custZip = emptyToNull(o.Customer.Zip)
 		}
 
+		paidAmount := o.Total
+		if len(o.PaymentReceived) > 0 {
+			var sum float64
+			for _, p := range o.PaymentReceived {
+				sum += p.Amount
+			}
+			if sum > 0 {
+				paidAmount = round2Money(sum)
+			}
+		}
+		actor := domain.OrderActor{UserID: cashierID, Ref: uRef, Name: "POS Cashier", Role: "POS"}
+		if cashierID > 0 {
+			var uname string
+			if tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(username,''), email, '') FROM users WHERE id = ? LIMIT 1`, cashierID).Scan(&uname) == nil && uname != "" {
+				actor.Name = uname
+			}
+		}
+
 		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO orders (
 			    ref, user_id, user_ref, payment_id, payment_status, payment_method, payment_method_ref,
-			    total, discount, shipping_fee, transaction_fee_charge, fee, status,
+			    total, paid_amount, refunded_amount, net_total, invoice_locked,
+			    discount, shipping_fee, transaction_fee_charge, fee, status,
 			    source_from, source_name, store_name, stock_id, stock_ref,
 			    customer_ref, customer_name, customer_email, customer_phone, customer_address, customer_city, customer_zip,
-			    created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Store', 'POS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			    completed_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?, 'Store', 'POS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			o.OrderID, uidVal, emptyToNull(uRef), emptyToNull(o.PaymentID), payStatus, emptyToNull(o.PaymentMethod), emptyToNull(o.PaymentMethodID),
-			o.Total, o.Discount, o.ShippingFee, o.TransactionFeeCharge, o.Fee, status,
+			round2Money(o.Total), paidAmount, round2Money(o.Total),
+			round2Money(o.Discount), round2Money(o.ShippingFee), round2Money(o.TransactionFeeCharge), round2Money(o.Fee), status,
 			emptyToNull(o.StoreName), stockID, emptyToNull(o.StockID),
 			custRef, custName, custEmail, custPhone, custAddr, custCity, custZip,
-			now, now,
+			now, now, now,
 		)
 		if err != nil {
 			return err
@@ -588,21 +652,18 @@ func (r *OrderRepository) CreatePOSOrder(ctx context.Context, o domain.Order, ca
 		}
 
 		for _, p := range o.PaymentReceived {
-			if _, err := tx.ExecContext(
-				ctx,
-				`INSERT INTO order_payments (order_id, external_payment_id, payment_method, payment_method_ref, amount, card_number, reference_id)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				orderInternalID, emptyToNull(p.ID), emptyToNull(p.PaymentMethod), emptyToNull(p.PaymentMethodID),
-				p.Amount, emptyToNull(p.CardNumber), emptyToNull(p.ReferenceID),
-			); err != nil {
+			if p.PaymentType == "" {
+				p.PaymentType = "SALE"
+			}
+			if err := appendOrderPaymentTx(ctx, tx, uint64(orderInternalID), o.OrderID, p, actor, now); err != nil {
 				return err
 			}
 		}
 
-		if _, err := tx.ExecContext(
-			ctx,
-			`INSERT INTO order_status_history (order_id, status, changed_at) VALUES (?, ?, ?)`,
-			orderInternalID, status, now,
+		if err := appendOrderHistoryTx(
+			ctx, tx, uint64(orderInternalID), "", status, payStatus, "CREATED",
+			actor, "", "In-store POS invoice completed and locked",
+			map[string]any{"source": "Store", "total": o.Total, "stockId": o.StockID}, now,
 		); err != nil {
 			return err
 		}
@@ -651,12 +712,13 @@ func (r *OrderRepository) ListExchanges(ctx context.Context, stockRef, orderRef 
 
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, original_order_ref, COALESCE(stock_ref,''),
-		        return_total, replacement_total, price_difference, COALESCE(credit_issued,0),
-		        COALESCE(payment_method,''), COALESCE(payment_received,0), COALESCE(refund_given,0),
-		        status, COALESCE(processed_by,''), COALESCE(processed_by_name,''), COALESCE(notes,''),
-		        created_at, updated_at
-		 FROM exchanges WHERE `+strings.Join(clauses, " AND ")+` ORDER BY created_at DESC LIMIT ?`,
+		`SELECT e.id, e.ref, e.original_order_ref, COALESCE(e.stock_ref,''),
+		        e.return_total, e.replacement_total, e.price_difference, COALESCE(e.credit_issued,0),
+		        COALESCE((SELECT cn.ref FROM credit_notes cn WHERE cn.exchange_id = e.id ORDER BY cn.id ASC LIMIT 1), ''),
+		        COALESCE(e.payment_method,''), COALESCE(e.payment_received,0), COALESCE(e.refund_given,0),
+		        e.status, COALESCE(e.processed_by,''), COALESCE(e.processed_by_name,''), COALESCE(e.notes,''),
+		        e.created_at, e.updated_at
+		 FROM exchanges e WHERE `+strings.Join(clauses, " AND ")+` ORDER BY e.created_at DESC LIMIT ?`,
 		args...,
 	)
 	if err != nil {
@@ -673,7 +735,7 @@ func (r *OrderRepository) ListExchanges(ctx context.Context, stockRef, orderRef 
 		var crAt, upAt sql.NullTime
 		if err := rows.Scan(
 			&internalID, &ex.ID, &ex.OriginalOrderID, &ex.StockID,
-			&ex.ReturnTotal, &ex.ReplacementTotal, &ex.PriceDifference, &ex.CreditIssued,
+			&ex.ReturnTotal, &ex.ReplacementTotal, &ex.PriceDifference, &ex.CreditIssued, &ex.CreditNoteID,
 			&ex.PaymentMethod, &ex.PaymentReceived, &ex.RefundGiven,
 			&ex.Status, &ex.ProcessedBy, &ex.ProcessedByName, &ex.Notes,
 			&crAt, &upAt,
@@ -696,7 +758,8 @@ func (r *OrderRepository) ListExchanges(ctx context.Context, stockRef, orderRef 
 	itemRows, err := r.db.QueryContext(
 		ctx,
 		`SELECT exchange_id, direction, item_ref, COALESCE(variant_ref,''), COALESCE(name,''), COALESCE(variant_name,''), COALESCE(size,''),
-		        quantity, price, discount, buying_price, COALESCE(stock_ref,''), COALESCE(thumbnail,''), COALESCE(item_type,''), COALESCE(max_quantity,0)
+		        quantity, price, discount, buying_price, COALESCE(stock_ref,''), COALESCE(thumbnail,''), COALESCE(item_type,''), COALESCE(max_quantity,0),
+		        COALESCE(item_condition,'RESTOCKABLE'), restocked
 		 FROM exchange_items WHERE exchange_id IN (`+placeholders(len(idArgs))+`) ORDER BY id ASC`,
 		idArgs...,
 	)
@@ -708,10 +771,13 @@ func (r *OrderRepository) ListExchanges(ctx context.Context, stockRef, orderRef 
 		var exID uint64
 		var dir string
 		var it domain.ExchangeItem
+		var restockedInt int
 		if itemRows.Scan(
 			&exID, &dir, &it.ItemID, &it.VariantID, &it.Name, &it.VariantName, &it.Size,
 			&it.Quantity, &it.Price, &it.Discount, &it.BuyingPrice, &it.StockID, &it.Thumbnail, &it.ItemType, &it.MaxQuantity,
+			&it.Condition, &restockedInt,
 		) == nil {
+			it.Restocked = restockedInt == 1
 			idx := idMap[exID]
 			if strings.EqualFold(dir, "RETURNED") {
 				list[idx].ReturnedItems = append(list[idx].ReturnedItems, it)
@@ -726,12 +792,13 @@ func (r *OrderRepository) ListExchanges(ctx context.Context, stockRef, orderRef 
 func (r *OrderRepository) FindExchangeByRef(ctx context.Context, ref string) (*domain.ExchangeRecord, error) {
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, ref, original_order_ref, COALESCE(stock_ref,''),
-		        return_total, replacement_total, price_difference, COALESCE(credit_issued,0),
-		        COALESCE(payment_method,''), COALESCE(payment_received,0), COALESCE(refund_given,0),
-		        status, COALESCE(processed_by,''), COALESCE(processed_by_name,''), COALESCE(notes,''),
-		        created_at, updated_at
-		 FROM exchanges WHERE ref = ? LIMIT 1`,
+		`SELECT e.id, e.ref, e.original_order_ref, COALESCE(e.stock_ref,''),
+		        e.return_total, e.replacement_total, e.price_difference, COALESCE(e.credit_issued,0),
+		        COALESCE((SELECT cn.ref FROM credit_notes cn WHERE cn.exchange_id = e.id ORDER BY cn.id ASC LIMIT 1), ''),
+		        COALESCE(e.payment_method,''), COALESCE(e.payment_received,0), COALESCE(e.refund_given,0),
+		        e.status, COALESCE(e.processed_by,''), COALESCE(e.processed_by_name,''), COALESCE(e.notes,''),
+		        e.created_at, e.updated_at
+		 FROM exchanges e WHERE e.ref = ? LIMIT 1`,
 		ref,
 	)
 	if err != nil {
@@ -746,7 +813,7 @@ func (r *OrderRepository) FindExchangeByRef(ctx context.Context, ref string) (*d
 	var crAt, upAt sql.NullTime
 	if err := rows.Scan(
 		&internalID, &ex.ID, &ex.OriginalOrderID, &ex.StockID,
-		&ex.ReturnTotal, &ex.ReplacementTotal, &ex.PriceDifference, &ex.CreditIssued,
+		&ex.ReturnTotal, &ex.ReplacementTotal, &ex.PriceDifference, &ex.CreditIssued, &ex.CreditNoteID,
 		&ex.PaymentMethod, &ex.PaymentReceived, &ex.RefundGiven,
 		&ex.Status, &ex.ProcessedBy, &ex.ProcessedByName, &ex.Notes,
 		&crAt, &upAt,
@@ -762,7 +829,8 @@ func (r *OrderRepository) FindExchangeByRef(ctx context.Context, ref string) (*d
 	itemRows, err := r.db.QueryContext(
 		ctx,
 		`SELECT direction, item_ref, COALESCE(variant_ref,''), COALESCE(name,''), COALESCE(variant_name,''), COALESCE(size,''),
-		        quantity, price, discount, buying_price, COALESCE(stock_ref,''), COALESCE(thumbnail,''), COALESCE(item_type,''), COALESCE(max_quantity,0)
+		        quantity, price, discount, buying_price, COALESCE(stock_ref,''), COALESCE(thumbnail,''), COALESCE(item_type,''), COALESCE(max_quantity,0),
+		        COALESCE(item_condition,'RESTOCKABLE'), restocked
 		 FROM exchange_items WHERE exchange_id = ? ORDER BY id ASC`,
 		internalID,
 	)
@@ -771,10 +839,13 @@ func (r *OrderRepository) FindExchangeByRef(ctx context.Context, ref string) (*d
 		for itemRows.Next() {
 			var dir string
 			var it domain.ExchangeItem
+			var restockedInt int
 			if itemRows.Scan(
 				&dir, &it.ItemID, &it.VariantID, &it.Name, &it.VariantName, &it.Size,
 				&it.Quantity, &it.Price, &it.Discount, &it.BuyingPrice, &it.StockID, &it.Thumbnail, &it.ItemType, &it.MaxQuantity,
+				&it.Condition, &restockedInt,
 			) == nil {
+				it.Restocked = restockedInt == 1
 				if strings.EqualFold(dir, "RETURNED") {
 					ex.ReturnedItems = append(ex.ReturnedItems, it)
 				} else {
@@ -786,14 +857,58 @@ func (r *OrderRepository) FindExchangeByRef(ctx context.Context, ref string) (*d
 	return &ex, nil
 }
 
-func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string, rec domain.ExchangeRecord, updatedOrderItems []domain.OrderItem, newOrderTotal float64) (*domain.ExchangeRecord, error) {
+// ProcessExchangeTx records an immutable Exchange document (`EXG`) without ever mutating original `order_items` or `orders.total`.
+// It validates remaining exchangeable quantities under a row lock, restores only RESTOCKABLE stock, deducts replacement stock,
+// records any top-up payment (`order_payments`) or issues a sequential Credit Note (`CRN`) for negative price differences,
+// and appends an `EXCHANGED` audit entry.
+func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string, rec domain.ExchangeRecord, actor domain.OrderActor) (*domain.ExchangeRecord, *domain.CreditNote, error) {
 	now := time.Now().UTC()
-	var createdRef string
+	var createdRef, createdCNRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var orderInternalID uint64
+		var curStatus, curPayStatus string
+		var curTotal, curPaid, curRefunded, curNet float64
 		var exRefsRaw []byte
-		if err := tx.QueryRowContext(ctx, `SELECT id, exchange_refs FROM orders WHERE ref = ? FOR UPDATE`, orderRef).Scan(&orderInternalID, &exRefsRaw); err != nil {
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT id, status, payment_status, total, paid_amount, refunded_amount, net_total, exchange_refs
+			 FROM orders WHERE ref = ? FOR UPDATE`,
+			orderRef,
+		).Scan(&orderInternalID, &curStatus, &curPayStatus, &curTotal, &curPaid, &curRefunded, &curNet, &exRefsRaw); err != nil {
 			return err
+		}
+
+		// Validate returned quantities against remaining unreturned/unexchanged items on the original invoice
+		remaining, itemMeta, _, err := getOrderRemainingQuantitiesTx(ctx, tx, orderInternalID)
+		if err != nil {
+			return err
+		}
+		requested := map[string]int{}
+		for idx := range rec.ReturnedItems {
+			ret := &rec.ReturnedItems[idx]
+			if ret.Quantity <= 0 {
+				return fmt.Errorf("returned item quantity must be positive")
+			}
+			k := orderItemKey(ret.ItemID, ret.VariantID, ret.Size)
+			meta, ok := itemMeta[k]
+			if !ok {
+				return fmt.Errorf("item %s (%s / %s) was not found on order #%s", ret.ItemID, ret.VariantID, ret.Size, orderRef)
+			}
+			requested[k] += ret.Quantity
+			if requested[k] > remaining[k] {
+				return fmt.Errorf("exchange return quantity (%d) exceeds remaining quantity (%d) for %s (%s)", requested[k], remaining[k], meta.Name, meta.Size)
+			}
+			if ret.BuyingPrice == 0 {
+				ret.BuyingPrice = meta.BuyingPrice
+			}
+			if ret.Name == "" {
+				ret.Name = meta.Name
+			}
+			if ret.VariantName == "" {
+				ret.VariantName = meta.VariantName
+			}
+			ret.Condition = domain.NormalizeReturnCondition(ret.Condition)
+			ret.Restocked = ret.Condition == domain.ReturnConditionRestockable
 		}
 
 		var stockInternalID any
@@ -802,10 +917,12 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 			stockInternalID = stID
 		}
 
-		// 1. Restore returned items (capping at 0 if zero/minus stock)
+		// 1. Restore ONLY restockable returned items (damaged items stay written off)
 		for _, ret := range rec.ReturnedItems {
-			if err := RestoreStockTx(ctx, tx, ret.ItemID, ret.VariantID, ret.Size, rec.StockID, ret.Quantity, false); err != nil {
-				return err
+			if ret.Restocked {
+				if err := RestoreStockTx(ctx, tx, ret.ItemID, ret.VariantID, ret.Size, rec.StockID, ret.Quantity, false); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -820,7 +937,7 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 			}
 		}
 
-		// 3. Create exchange + items
+		// 3. Create immutable exchange + exchange_items
 		res, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO exchanges (
@@ -830,8 +947,8 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 			    processed_by, processed_by_name, notes, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			auth.NewTempRef(), orderInternalID, orderRef, stockInternalID, rec.StockID,
-			rec.ReturnTotal, rec.ReplacementTotal, rec.PriceDifference, rec.CreditIssued,
-			emptyToNull(rec.PaymentMethod), rec.PaymentReceived, rec.RefundGiven, rec.Status,
+			round2Money(rec.ReturnTotal), round2Money(rec.ReplacementTotal), round2Money(rec.PriceDifference), round2Money(rec.CreditIssued),
+			emptyToNull(rec.PaymentMethod), round2Money(rec.PaymentReceived), round2Money(rec.RefundGiven), rec.Status,
 			emptyToNull(rec.ProcessedBy), emptyToNull(rec.ProcessedByName), emptyToNull(rec.Notes), now, now,
 		)
 		if err != nil {
@@ -844,13 +961,21 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 		}
 
 		insertItem := func(dir string, it domain.ExchangeItem) error {
+			cond := domain.ReturnConditionRestockable
+			restockedFlag := 1
+			if dir == "RETURNED" {
+				cond = domain.NormalizeReturnCondition(it.Condition)
+				if !it.Restocked {
+					restockedFlag = 0
+				}
+			}
 			_, err := tx.ExecContext(
 				ctx,
-				`INSERT INTO exchange_items (exchange_id, direction, item_ref, variant_ref, name, variant_name, size, quantity, price, discount, buying_price, stock_ref, thumbnail, item_type, max_quantity)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT INTO exchange_items (exchange_id, direction, item_ref, variant_ref, name, variant_name, size, quantity, price, discount, buying_price, stock_ref, thumbnail, item_type, max_quantity, item_condition, restocked)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				exID, dir, it.ItemID, emptyToNull(it.VariantID), emptyToNull(it.Name), emptyToNull(it.VariantName),
 				emptyToNull(it.Size), it.Quantity, it.Price, it.Discount, it.BuyingPrice, emptyToNull(rec.StockID),
-				emptyToNull(it.Thumbnail), emptyToNull(it.ItemType), it.MaxQuantity,
+				emptyToNull(it.Thumbnail), emptyToNull(it.ItemType), it.MaxQuantity, cond, restockedFlag,
 			)
 			return err
 		}
@@ -865,19 +990,53 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 			}
 		}
 
-		// 4. Update order items, total, and exchange_refs
-		if _, err := tx.ExecContext(ctx, `DELETE FROM order_items WHERE order_id = ?`, orderInternalID); err != nil {
-			return err
+		// 4. Financial settlement (top-up payment OR Credit Note) WITHOUT mutating original order_items or orders.total
+		newPaid := curPaid
+		newRefunded := curRefunded
+		baseNet := curNet
+		if baseNet == 0 && !domain.IsTerminalOrderStatus(curStatus) {
+			baseNet = curTotal
 		}
-		for _, it := range updatedOrderItems {
-			if _, err := tx.ExecContext(
-				ctx,
-				`INSERT INTO order_items (order_id, item_ref, variant_ref, name, variant_name, size, quantity, price, buying_price, discount, thumbnail, item_type)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				orderInternalID, it.ItemID, emptyToNull(it.VariantID), emptyToNull(it.Name), emptyToNull(it.VariantName),
-				emptyToNull(it.Size), it.Quantity, it.Price, it.BuyingPrice, it.Discount, emptyToNull(it.Thumbnail), emptyToNull(it.ItemType),
-			); err != nil {
+		newNet := round2Money(baseNet + rec.PriceDifference)
+		if newNet < 0 {
+			newNet = 0
+		}
+
+		if rec.PriceDifference > 0 {
+			topUp := round2Money(rec.PriceDifference)
+			if err := appendOrderPaymentTx(ctx, tx, orderInternalID, orderRef, domain.OrderPayment{
+				ID:            createdRef,
+				PaymentType:   "EXCHANGE_TOPUP",
+				PaymentMethod: rec.PaymentMethod,
+				Amount:        topUp,
+				ReferenceID:   rec.ReferenceNo,
+				BankAccountID: rec.BankAccountID,
+				Notes:         fmt.Sprintf("Balance collected for exchange %s", createdRef),
+			}, actor, now); err != nil {
 				return err
+			}
+			newPaid = round2Money(curPaid + topUp)
+		} else if rec.PriceDifference < 0 {
+			creditAmt := round2Money(-rec.PriceDifference)
+			refundMethod := domain.NormalizeRefundMethod(rec.RefundMethod)
+			if rec.RefundMethod == "" {
+				if rec.RefundGiven > 0 {
+					refundMethod = domain.NormalizeRefundMethod(rec.PaymentMethod)
+				} else {
+					refundMethod = domain.RefundMethodStoreCredit
+				}
+			}
+			cnRef, err := insertCreditNoteTx(
+				ctx, tx, orderInternalID, orderRef, nil, "", &exID, createdRef,
+				"EXCHANGE_CREDIT", creditAmt, refundMethod, rec.BankAccountID, rec.ReferenceNo,
+				fmt.Sprintf("Exchange %s credit/refund difference", createdRef), rec.Notes, actor, now,
+			)
+			if err != nil {
+				return err
+			}
+			createdCNRef = cnRef
+			if refundMethod != domain.RefundMethodStoreCredit {
+				newRefunded = round2Money(curRefunded + creditAmt)
 			}
 		}
 
@@ -886,17 +1045,40 @@ func (r *OrderRepository) ProcessExchangeTx(ctx context.Context, orderRef string
 		exRefs = append(exRefs, createdRef)
 		exRefsJSON, _ := json.Marshal(exRefs)
 
-		_, err = tx.ExecContext(
+		if _, err := tx.ExecContext(
 			ctx,
-			`UPDATE orders SET total = ?, exchange_refs = ?, updated_at = UTC_TIMESTAMP(3) WHERE id = ?`,
-			newOrderTotal, string(exRefsJSON), orderInternalID,
+			`UPDATE orders SET paid_amount = ?, refunded_amount = ?, net_total = ?, exchange_refs = ?, invoice_locked = 1, updated_at = ? WHERE id = ?`,
+			newPaid, newRefunded, newNet, string(exRefsJSON), now, orderInternalID,
+		); err != nil {
+			return err
+		}
+
+		meta := map[string]any{
+			"exchangeId":       createdRef,
+			"returnTotal":      round2Money(rec.ReturnTotal),
+			"replacementTotal": round2Money(rec.ReplacementTotal),
+			"priceDifference":  round2Money(rec.PriceDifference),
+		}
+		if createdCNRef != "" {
+			meta["creditNoteId"] = createdCNRef
+		}
+		return appendOrderHistoryTx(
+			ctx, tx, orderInternalID, curStatus, curStatus, curPayStatus, "EXCHANGED",
+			actor, "Order exchange processed", rec.Notes, meta, now,
 		)
-		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return r.FindExchangeByRef(ctx, createdRef)
+	ex, err := r.FindExchangeByRef(ctx, createdRef)
+	if err != nil {
+		return nil, nil, err
+	}
+	var cn *domain.CreditNote
+	if createdCNRef != "" {
+		cn, _ = r.FindCreditNoteByRef(ctx, createdCNRef)
+	}
+	return ex, cn, nil
 }
 
 // ==================== POS Petty Cash & Notification Dedup ====================
