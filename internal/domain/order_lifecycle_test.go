@@ -111,3 +111,53 @@ func TestImmutabilityAndSameDayGuards(t *testing.T) {
 		t.Fatalf("expected next Colombo day to return false")
 	}
 }
+
+func TestComputeOrderFinancialsPrepaidDelivery(t *testing.T) {
+	// Completed & Paid COD order with deliveryFeePrepaid=true must have 0 balance due.
+	paidCompleted := &Order{
+		Status:             OrderStatusCompleted,
+		PaymentStatus:      PaymentStatusPaid,
+		PaymentMethod:      "CASH ON DELIVERY",
+		Total:              6425,
+		ShippingFee:        425,
+		PaidAmount:         6425,
+		NetTotal:           6425,
+		DeliveryFeePrepaid: true,
+	}
+	ComputeOrderFinancials(paidCompleted)
+	if paidCompleted.BalanceDue != 0 {
+		t.Fatalf("expected 0 BalanceDue on Paid/Completed order, got %v", paidCompleted.BalanceDue)
+	}
+
+	// Active prepaid COD order where delivery fee was added to PaidAmount must not double-subtract.
+	activeWithPaid := &Order{
+		Status:             OrderStatusProcessing,
+		PaymentStatus:      PaymentStatusPartiallyPaid,
+		PaymentMethod:      "CASH ON DELIVERY",
+		Total:              6425,
+		ShippingFee:        425,
+		PaidAmount:         425,
+		NetTotal:           6425,
+		DeliveryFeePrepaid: true,
+	}
+	ComputeOrderFinancials(activeWithPaid)
+	if activeWithPaid.BalanceDue != 6000 {
+		t.Fatalf("expected 6000 BalanceDue, got %v", activeWithPaid.BalanceDue)
+	}
+
+	// Legacy active prepaid COD order with PaidAmount=0 deducts prepaid ShippingFee once.
+	legacyZeroPaid := &Order{
+		Status:             OrderStatusProcessing,
+		PaymentStatus:      PaymentStatusPending,
+		PaymentMethod:      "COD",
+		Total:              6425,
+		ShippingFee:        425,
+		PaidAmount:         0,
+		NetTotal:           6425,
+		DeliveryFeePrepaid: true,
+	}
+	ComputeOrderFinancials(legacyZeroPaid)
+	if legacyZeroPaid.BalanceDue != 6000 {
+		t.Fatalf("expected 6000 BalanceDue on legacy zero-paid prepaid order, got %v", legacyZeroPaid.BalanceDue)
+	}
+}

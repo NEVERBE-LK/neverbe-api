@@ -186,6 +186,12 @@ func IsSameColomboBusinessDay(createdAt time.Time, now time.Time) bool {
 	return c.Year() == n.Year() && c.Month() == n.Month() && c.Day() == n.Day()
 }
 
+// IsCODPaymentMethod reports whether paymentMethod represents Cash on Delivery.
+func IsCODPaymentMethod(paymentMethod string) bool {
+	pm := strings.ToLower(strings.TrimSpace(paymentMethod))
+	return strings.Contains(pm, "cod") || strings.Contains(pm, "cash on delivery")
+}
+
 // ComputeOrderFinancials sets BalanceDue and ensures NetTotal is consistent on a hydrated Order.
 func ComputeOrderFinancials(o *Order) {
 	if o == nil {
@@ -195,8 +201,13 @@ func ComputeOrderFinancials(o *Order) {
 	if effectiveTotal == 0 && !IsTerminalOrderStatus(o.Status) && NormalizePaymentStatus(o.PaymentStatus) != PaymentStatusRefunded {
 		effectiveTotal = o.Total
 	}
-	bal := math.Round((o.Total-o.PaidAmount)*100) / 100
-	if IsTerminalOrderStatus(o.Status) || NormalizePaymentStatus(o.PaymentStatus) == PaymentStatusRefunded || NormalizePaymentStatus(o.PaymentStatus) == PaymentStatusVoided || NormalizePaymentStatus(o.PaymentStatus) == PaymentStatusCancelled {
+	effectivePaid := o.PaidAmount
+	if o.DeliveryFeePrepaid && IsCODPaymentMethod(o.PaymentMethod) && effectivePaid == 0 && o.ShippingFee > 0 {
+		effectivePaid = o.ShippingFee
+	}
+	bal := math.Round((o.Total-effectivePaid)*100) / 100
+	ps := NormalizePaymentStatus(o.PaymentStatus)
+	if IsTerminalOrderStatus(o.Status) || ps == PaymentStatusPaid || ps == PaymentStatusRefunded || ps == PaymentStatusVoided || ps == PaymentStatusCancelled {
 		bal = 0
 	}
 	if bal < 0 {
