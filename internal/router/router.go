@@ -23,6 +23,8 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	}
 
 	r := gin.New()
+	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
+	r.TrustedPlatform = gin.PlatformCloudflare
 	r.Use(gin.Logger(), gin.Recovery())
 	origins := cfg.AllowedOrigins
 	if len(origins) == 0 {
@@ -103,6 +105,39 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 
 	requireAuth := middleware.RequireAuth(cfg.JWTSecret, db)
 
+	noOpMiddleware := func(c *gin.Context) { c.Next() }
+	publicWebLimit := noOpMiddleware
+	authRateLimit := noOpMiddleware
+	sensitiveWriteLimit := noOpMiddleware
+	if !cfg.RateLimitDisabled {
+		publicWebLimit = middleware.NewRateLimiter(middleware.RateLimitConfig{
+			Rate:               12,
+			Burst:              60,
+			MaxEntriesPerShard: 512,
+			ShouldSkip: func(c *gin.Context) bool {
+				switch c.FullPath() {
+				case "/api/v1/web/ipg/payhere/notify",
+					"/api/v1/web/ipg/koko/notify":
+					return true
+				default:
+					return false
+				}
+			},
+		}).Middleware()
+		authRateLimit = middleware.NewRateLimiter(middleware.RateLimitConfig{
+			Rate:               0.25,
+			Burst:              10,
+			MaxEntriesPerShard: 128,
+			Message:            "Too many authentication attempts. Please wait a moment before trying again.",
+		}).Middleware()
+		sensitiveWriteLimit = middleware.NewRateLimiter(middleware.RateLimitConfig{
+			Rate:               1,
+			Burst:              20,
+			MaxEntriesPerShard: 128,
+			Message:            "Too many requests. Please slow down and try again shortly.",
+		}).Middleware()
+	}
+
 	r.GET("/livez", health.Live)
 	r.GET("/health", health.Check)
 
@@ -110,10 +145,10 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	{
 		v1.GET("/health", health.Check)
 
-		registerAuthRoutes(v1, requireAuth, authHandler)
-		registerERPRoutes(v1, requireAuth, db, authHandler, notifHandler, erpMasterHandler, erpAdminHandler, erpSettingsHandler, erpInvHandler, erpOrderHandler, erpMktHandler, erpFinHandler, erpCommsHandler, erpAnalyticsHandler)
+		registerAuthRoutes(v1, requireAuth, authRateLimit, authHandler)
+		registerERPRoutes(v1, requireAuth, authRateLimit, db, authHandler, notifHandler, erpMasterHandler, erpAdminHandler, erpSettingsHandler, erpInvHandler, erpOrderHandler, erpMktHandler, erpFinHandler, erpCommsHandler, erpAnalyticsHandler)
 		registerPOSRoutes(v1, requireAuth, db, authHandler, notifHandler, posHandler)
-		registerWebRoutes(v1, webCatalogHandler, webSettingsHandler, webMktHandler, webCheckoutHandler)
+		registerWebRoutes(v1, publicWebLimit, authRateLimit, sensitiveWriteLimit, webCatalogHandler, webSettingsHandler, webMktHandler, webCheckoutHandler)
 	}
 
 	r.NoRoute(func(c *gin.Context) {
@@ -123,10 +158,10 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	return r
 }
 
-func registerAuthRoutes(v1 *gin.RouterGroup, requireAuth gin.HandlerFunc, authHandler *handler.AuthHandler) {
+func registerAuthRoutes(v1 *gin.RouterGroup, requireAuth, authRateLimit gin.HandlerFunc, authHandler *handler.AuthHandler) {
 	authGroup := v1.Group("/auth")
 	{
-		authGroup.POST("/login", authHandler.Login)
+		authGroup.POST("/login", authRateLimit, authHandler.Login)
 		authGroup.POST("/logout", authHandler.Logout)
 		authGroup.GET("/me", requireAuth, authHandler.Me)
 	}
@@ -135,6 +170,7 @@ func registerAuthRoutes(v1 *gin.RouterGroup, requireAuth gin.HandlerFunc, authHa
 func registerERPRoutes(
 	v1 *gin.RouterGroup,
 	requireAuth gin.HandlerFunc,
+	authRateLimit gin.HandlerFunc,
 	db *sql.DB,
 	authHandler *handler.AuthHandler,
 	notifHandler *handler.NotificationHandler,
@@ -150,6 +186,7 @@ func registerERPRoutes(
 ) {
 	// Unauthenticated password recovery endpoints for ERP staff
 	erpReset := v1.Group("/erp/auth/reset-password")
+	erpReset.Use(authRateLimit)
 	{
 		erpReset.POST("/request", admin.RequestPasswordReset)
 		erpReset.POST("/verify-email", admin.VerifyPasswordResetEmail)
@@ -529,12 +566,16 @@ func registerPOSRoutes(
 
 func registerWebRoutes(
 	v1 *gin.RouterGroup,
+	publicWebLimit gin.HandlerFunc,
+	authRateLimit gin.HandlerFunc,
+	sensitiveWriteLimit gin.HandlerFunc,
 	catalog *handler.WebCatalogHandler,
 	webSettings *handler.WebSettingsHandler,
 	webMkt *handler.WebMarketingHandler,
 	checkout *handler.WebCheckoutHandler,
 ) {
 	webGroup := v1.Group("/web")
+	webGroup.Use(publicWebLimit)
 	{
 		webGroup.GET("/brands", catalog.ListBrands)
 		webGroup.GET("/brands/dropdown", catalog.BrandDropdown)
@@ -556,26 +597,26 @@ func registerWebRoutes(
 		webGroup.GET("/combos", webMkt.ListCombos)
 		webGroup.GET("/combos/:id", webMkt.GetCombo)
 		webGroup.GET("/coupons", webMkt.ListCoupons)
-		webGroup.POST("/coupons/validate", webMkt.ValidateCoupon)
+		webGroup.POST("/coupons/validate", sensitiveWriteLimit, webMkt.ValidateCoupon)
 		webGroup.GET("/promotions", webMkt.ListPromotions)
 
 		webGroup.GET("/payment-methods", checkout.ListPaymentMethods)
-		webGroup.POST("/fraud-check", checkout.FraudCheck)
-		webGroup.POST("/otp", checkout.SendOTP)
-		webGroup.POST("/otp/verify", checkout.VerifyOTP)
+		webGroup.POST("/fraud-check", sensitiveWriteLimit, checkout.FraudCheck)
+		webGroup.POST("/otp", authRateLimit, checkout.SendOTP)
+		webGroup.POST("/otp/verify", authRateLimit, checkout.VerifyOTP)
 
 		webGroup.GET("/orders", checkout.ListUserOrders)
-		webGroup.POST("/orders", checkout.CreateOrder)
-		webGroup.GET("/orders/generate-id", checkout.GenerateOrderID)
+		webGroup.POST("/orders", sensitiveWriteLimit, checkout.CreateOrder)
+		webGroup.GET("/orders/generate-id", sensitiveWriteLimit, checkout.GenerateOrderID)
 		webGroup.GET("/orders/:orderId", checkout.GetOrder)
 		webGroup.GET("/orders/:orderId/prepaid-status", checkout.GetOrderPrepaidStatus)
 		webGroup.GET("/orders/:orderId/tracking", checkout.GetOrderTracking)
 		webGroup.GET("/orders/:orderId/cod/notifications", checkout.TriggerCODNotifications)
 
-		webGroup.POST("/ipg/payhere/initiate", checkout.PayHereInitiate)
-		webGroup.POST("/ipg/payhere/initiate-shipping-prepaid", checkout.PayHereInitiate)
+		webGroup.POST("/ipg/payhere/initiate", sensitiveWriteLimit, checkout.PayHereInitiate)
+		webGroup.POST("/ipg/payhere/initiate-shipping-prepaid", sensitiveWriteLimit, checkout.PayHereInitiate)
 		webGroup.POST("/ipg/payhere/notify", checkout.PayHereNotify)
-		webGroup.POST("/ipg/koko/initiate", checkout.KokoInitiate)
+		webGroup.POST("/ipg/koko/initiate", sensitiveWriteLimit, checkout.KokoInitiate)
 		webGroup.POST("/ipg/koko/notify", checkout.KokoNotify)
 
 		webGroup.GET("/customers/addresses", checkout.CustomerAddressesGet)

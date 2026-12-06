@@ -28,6 +28,7 @@ type Config struct {
 	AllowedOrigins    []string
 	JWTSecret         string
 	JWTTTL            time.Duration
+	RateLimitDisabled bool
 
 	// External integrations & messaging
 	MailtrapAPIKey     string
@@ -105,6 +106,7 @@ func Load() Config {
 		AllowedOrigins:    resolveAllowedOrigins(env),
 		JWTSecret:         jwtSecret,
 		JWTTTL:            time.Duration(getEnvInt("JWT_TTL_HOURS", 24)) * time.Hour,
+		RateLimitDisabled: strings.EqualFold(getEnv("RATE_LIMIT_ENABLED", "true"), "false") || strings.EqualFold(getEnv("RATE_LIMIT_DISABLED", "false"), "true"),
 
 		MailtrapAPIKey:     mailtrapKey,
 		MailFrom:           getEnv("MAIL_FROM", "orders@neverbe.lk"),

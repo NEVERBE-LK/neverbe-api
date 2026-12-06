@@ -179,3 +179,83 @@ func TestGinRouteRegistryIntegrity(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicRateLimitingAndExemptions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	eng := router.New(config.Config{Env: "testing", JWTSecret: "rate-limit-secret"}, nil, nil)
+
+	// 1. Public login endpoint throttles after burst (10) per trusted Cloudflare client IP,
+	//    while separating distinct CF-Connecting-IP visitors arriving via loopback Caddy (127.0.0.1).
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.50")
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("unexpected 429 within auth burst at request %d", i)
+		}
+	}
+	blockedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	blockedReq.RemoteAddr = "127.0.0.1:4321"
+	blockedReq.Header.Set("CF-Connecting-IP", "203.0.113.50")
+	blockedRec := httptest.NewRecorder()
+	eng.ServeHTTP(blockedRec, blockedReq)
+	if blockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after exceeding auth burst, got %d", blockedRec.Code)
+	}
+
+	// Another visitor behind the same loopback Caddy proxy gets a fresh bucket.
+	otherReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	otherReq.RemoteAddr = "127.0.0.1:4321"
+	otherReq.Header.Set("CF-Connecting-IP", "203.0.113.51")
+	otherRec := httptest.NewRecorder()
+	eng.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code == http.StatusTooManyRequests {
+		t.Fatal("expected distinct CF-Connecting-IP visitor not to share rate limit bucket")
+	}
+
+	// 2. Non-public / authenticated routes (ERP/POS) must NOT be rate limited.
+	for i := 0; i < 75; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/erp/notifications", nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.99")
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("expected non-public ERP route never to return 429 (hit at %d)", i)
+		}
+	}
+
+	// 3. Public storefront /web routes allow burst up to 60 and throttle on 61st rapid request.
+	for i := 0; i < 60; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/web/products", nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.88")
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("unexpected 429 within public web burst at request %d", i)
+		}
+	}
+	webBlocked := httptest.NewRequest(http.MethodGet, "/api/v1/web/products", nil)
+	webBlocked.RemoteAddr = "127.0.0.1:4321"
+	webBlocked.Header.Set("CF-Connecting-IP", "203.0.113.88")
+	webBlockedRec := httptest.NewRecorder()
+	eng.ServeHTTP(webBlockedRec, webBlocked)
+	if webBlockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after exceeding public web burst, got %d", webBlockedRec.Code)
+	}
+
+	// 4. Payment gateway IPN notify callbacks on /web/ipg/*/notify must remain exempt past global burst (60).
+	for i := 0; i < 75; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/web/ipg/payhere/notify", nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.77")
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Fatalf("expected IPG notify webhook never to return 429 (hit at %d)", i)
+		}
+	}
+}
