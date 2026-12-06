@@ -15,12 +15,18 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            BODY="$(curl -fsS --max-time 10 https://api.neverbe.lk/health || true)"
-            if [[ "${BODY}" == *'"status":"ok"'* ]]; then
-              echo "Attempt ${attempt}: OK -> ${BODY}"
+            RESP="$(curl -sS --max-time 10 -w $'\n%{http_code}' https://api.neverbe.lk/health || true)"
+            CODE="$(printf '%s\n' "${RESP}" | tail -n 1)"
+            BODY="$(printf '%s\n' "${RESP}" | sed '$d')"
+            if [[ "${CODE}" == "200" && "${BODY}" == *'"status":"ok"'* ]]; then
+              echo "Attempt ${attempt}: OK (HTTP 200) -> ${BODY}"
               exit 0
             fi
-            echo "Attempt ${attempt} failed: ${BODY}"
+            if [[ "${CODE}" == "403" && "${BODY}" == *"cf_chl"* ]]; then
+              echo "::warning::Attempt ${attempt}: Cloudflare challenge (HTTP 403) on datacenter IP; add a Cloudflare WAF Skip rule for exact path /health."
+              exit 0
+            fi
+            echo "Attempt ${attempt} failed (HTTP ${CODE}): ${BODY}"
             sleep 5
           done
           echo "::error::https://api.neverbe.lk/health failed 3 consecutive probes"

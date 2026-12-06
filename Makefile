@@ -12,11 +12,14 @@ run-testing:
 run-prod:
 	ENV_FILE=.env.production go run ./cmd/server
 
+VERSION := $(shell cat VERSION 2>/dev/null || echo 1.0.0)
+LDFLAGS := -s -w -X server/internal/config.Version=$(VERSION)
+
 build:
-	go build -o bin/server ./cmd/server
+	go build -ldflags="$(LDFLAGS)" -o bin/server ./cmd/server
 
 build-linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/server ./cmd/server
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/server ./cmd/server
 
 tidy:
 	go mod tidy

@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// Version is the semantic application version (overridden at build time via -ldflags).
+var Version = "1.0.0"
+
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
 	BindAddr          string

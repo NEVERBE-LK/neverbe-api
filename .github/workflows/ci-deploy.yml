@@ -54,7 +54,9 @@ jobs:
         run: go test -race -count=1 ./...
 
       - name: Build Linux binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/server ./cmd/server
+        run: |
+          APP_VERSION="$(tr -d '[:space:]' < VERSION 2>/dev/null || echo 1.0.0)"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X server/internal/config.Version=${APP_VERSION}" -o bin/server ./cmd/server
 
       - name: Upload built binary
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'

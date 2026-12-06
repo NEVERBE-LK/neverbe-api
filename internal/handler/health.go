@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"server/internal/config"
 	"server/internal/response"
 )
 
@@ -21,7 +22,7 @@ func NewHealthHandler(db *sql.DB) *HealthHandler {
 
 func (h *HealthHandler) Live(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	response.JSON(c, http.StatusOK, gin.H{"status": "ok", "success": true})
+	response.JSON(c, http.StatusOK, gin.H{"status": "ok", "success": true, "version": config.Version})
 }
 
 func (h *HealthHandler) Check(c *gin.Context) {
@@ -31,7 +32,7 @@ func (h *HealthHandler) Check(c *gin.Context) {
 
 		if err := h.db.PingContext(ctx); err != nil {
 			c.Header("Cache-Control", "no-store")
-			response.JSON(c, http.StatusServiceUnavailable, gin.H{"status": "degraded", "success": false})
+			response.JSON(c, http.StatusServiceUnavailable, gin.H{"status": "degraded", "success": false, "version": config.Version})
 			return
 		}
 	}

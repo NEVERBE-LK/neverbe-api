@@ -52,7 +52,7 @@ func TestHealthEndpoint(t *testing.T) {
 			if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
-			if len(body) != 2 || body["status"] != tc.status || body["success"] != (tc.statusCode == http.StatusOK) {
+			if len(body) != 3 || body["status"] != tc.status || body["success"] != (tc.statusCode == http.StatusOK) || body["version"] != config.Version {
 				t.Fatalf("unexpected health payload: %+v", body)
 			}
 		})
