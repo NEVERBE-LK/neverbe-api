@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 
 	"server/internal/apperror"
 	"server/internal/domain"
@@ -52,6 +53,32 @@ func (s *NotificationService) MarkERPRead(ctx context.Context, id string, all bo
 		return "", apperror.Internal("Failed to mark notification as read", err)
 	}
 	return "Notification marked as read", nil
+}
+
+func (s *NotificationService) DeleteERPNotifications(ctx context.Context, id string, all bool, readOnly bool) (string, error) {
+	if s.repo == nil {
+		return "", apperror.ServiceUnavailable("Database not configured")
+	}
+	trimmedID := strings.TrimSpace(id)
+	if all {
+		if _, err := s.repo.DeleteAllERPNotifications(ctx, false); err != nil {
+			return "", apperror.Internal("Failed to clear notifications", err)
+		}
+		return "All notifications cleared", nil
+	}
+	if readOnly {
+		if _, err := s.repo.DeleteAllERPNotifications(ctx, true); err != nil {
+			return "", apperror.Internal("Failed to clear read notifications", err)
+		}
+		return "Read notifications cleared", nil
+	}
+	if trimmedID != "" {
+		if err := s.repo.DeleteERPNotification(ctx, trimmedID); err != nil {
+			return "", apperror.Internal("Failed to delete notification", err)
+		}
+		return "Notification deleted", nil
+	}
+	return "", apperror.BadRequest("Missing ID, 'all', or 'readOnly' flag")
 }
 
 func (s *NotificationService) CountProcessingOrders(ctx context.Context) (int, error) {

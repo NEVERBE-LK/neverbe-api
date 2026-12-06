@@ -162,6 +162,8 @@ func registerERPRoutes(
 		erpGroup.POST("/auth/verify", authHandler.VerifyCredentials)
 		erpGroup.GET("/notifications", notifHandler.ListERPNotifications)
 		erpGroup.PATCH("/notifications", notifHandler.MarkERPNotificationsRead)
+		erpGroup.DELETE("/notifications", notifHandler.DeleteERPNotifications)
+		erpGroup.DELETE("/notifications/:id", notifHandler.DeleteERPNotifications)
 		erpGroup.POST("/notifications/send-manual", middleware.RequireAnyPermission(db, "manage_communications", "send_custom_notifications"), comms.SendManualNotification)
 		erpGroup.POST("/notifications/subscribe", middleware.RequirePermission(db, "view_communications"), comms.SubscribeAlerts)
 		erpGroup.GET("/communications", middleware.RequirePermission(db, "view_communications"), comms.ListCommunications)

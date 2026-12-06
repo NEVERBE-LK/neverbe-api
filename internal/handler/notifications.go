@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"server/internal/response"
@@ -46,6 +49,37 @@ func (h *NotificationHandler) MarkERPNotificationsRead(c *gin.Context) {
 	}
 
 	msg, err := h.svc.MarkERPRead(c.Request.Context(), req.ID, req.All)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.Success(c, http.StatusOK, nil, msg)
+}
+
+func (h *NotificationHandler) DeleteERPNotifications(c *gin.Context) {
+	id := strings.TrimSpace(c.Param("id"))
+	if id == "" {
+		id = strings.TrimSpace(c.Query("id"))
+	}
+	all := strings.EqualFold(c.Query("all"), "true")
+	readOnly := strings.EqualFold(c.Query("readOnly"), "true")
+
+	if id == "" && !all && !readOnly && c.Request.Body != nil && c.Request.ContentLength != 0 {
+		var req struct {
+			ID       string `json:"id"`
+			All      bool   `json:"all"`
+			ReadOnly bool   `json:"readOnly"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			response.Error(c, http.StatusBadRequest, "Invalid request payload", nil)
+			return
+		}
+		id = strings.TrimSpace(req.ID)
+		all = req.All
+		readOnly = req.ReadOnly
+	}
+
+	msg, err := h.svc.DeleteERPNotifications(c.Request.Context(), id, all, readOnly)
 	if err != nil {
 		response.HandleError(c, err)
 		return

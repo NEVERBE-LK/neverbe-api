@@ -23,6 +23,8 @@ func TestProtectedEndpointsRequireJWT(t *testing.T) {
 		{http.MethodGet, "/api/v1/auth/me"},
 		{http.MethodGet, "/api/v1/erp/notifications"},
 		{http.MethodPatch, "/api/v1/erp/notifications"},
+		{http.MethodDelete, "/api/v1/erp/notifications"},
+		{http.MethodDelete, "/api/v1/erp/notifications/NT000001"},
 		{http.MethodPost, "/api/v1/erp/auth/verify"},
 		{http.MethodGet, "/api/v1/erp/communications"},
 		{http.MethodGet, "/api/v1/erp/master/brands"},
@@ -244,5 +246,74 @@ func TestERPAdminUsersRolesSpammersAndSettings(t *testing.T) {
 	_ = json.Unmarshal(chkW.Body.Bytes(), &chkBody)
 	if !chkBody.IsBlacklisted {
 		t.Fatalf("expected seeded spammer phone to report isBlacklisted=true, got %s", chkW.Body.String())
+	}
+}
+
+func TestERPNotificationsDeleteAndClear(t *testing.T) {
+	env := newTestEnv(t)
+
+	prefix := "NT_TEST_" + auth.NewRef("", 6, true)
+	ref1 := prefix + "_1"
+	ref2 := prefix + "_2"
+	ref3 := prefix + "_3"
+
+	t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM erp_notifications WHERE ref LIKE ?`, prefix+"%")
+	})
+
+	for i, ref := range []string{ref1, ref2, ref3} {
+		if _, err := env.DB.Exec(
+			`INSERT INTO erp_notifications (ref, type, title, message, metadata, is_read, created_at)
+			 VALUES (?, 'SYSTEM', ?, 'Notification delete test', '{}', 0, UTC_TIMESTAMP(3))`,
+			ref, "Test Alert "+string(rune('A'+i)),
+		); err != nil {
+			t.Fatalf("seed notification %s: %v", ref, err)
+		}
+	}
+
+	listW := env.authedGet("/api/v1/erp/notifications?limit=50")
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET notifications failed: %d (%s)", listW.Code, listW.Body.String())
+	}
+
+	// Missing parameters should return 400
+	badDel := env.doReq(http.MethodDelete, "/api/v1/erp/notifications", env.AdminToken, nil, "")
+	if badDel.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when deleting with no id/all/readOnly, got %d (%s)", badDel.Code, badDel.Body.String())
+	}
+
+	// Single delete by ref
+	delOne := env.doReq(http.MethodDelete, "/api/v1/erp/notifications/"+ref1, env.AdminToken, nil, "")
+	if delOne.Code != http.StatusOK {
+		t.Fatalf("DELETE single notification failed: %d (%s)", delOne.Code, delOne.Body.String())
+	}
+	var count int
+	if err := env.DB.QueryRow(`SELECT COUNT(*) FROM erp_notifications WHERE ref = ?`, ref1).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected %s to be deleted, count=%d err=%v", ref1, count, err)
+	}
+
+	// Mark ref2 read, then clear readOnly=true
+	markW := env.authedJSON(http.MethodPatch, "/api/v1/erp/notifications", map[string]any{"id": ref2})
+	if markW.Code != http.StatusOK {
+		t.Fatalf("PATCH mark read failed: %d (%s)", markW.Code, markW.Body.String())
+	}
+	delRead := env.doReq(http.MethodDelete, "/api/v1/erp/notifications?readOnly=true", env.AdminToken, nil, "")
+	if delRead.Code != http.StatusOK {
+		t.Fatalf("DELETE readOnly failed: %d (%s)", delRead.Code, delRead.Body.String())
+	}
+	if err := env.DB.QueryRow(`SELECT COUNT(*) FROM erp_notifications WHERE ref = ?`, ref2).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected read notification %s to be deleted, count=%d err=%v", ref2, count, err)
+	}
+	if err := env.DB.QueryRow(`SELECT COUNT(*) FROM erp_notifications WHERE ref = ?`, ref3).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected unread notification %s to remain, count=%d err=%v", ref3, count, err)
+	}
+
+	// Clear all
+	delAll := env.doReq(http.MethodDelete, "/api/v1/erp/notifications?all=true", env.AdminToken, nil, "")
+	if delAll.Code != http.StatusOK {
+		t.Fatalf("DELETE all failed: %d (%s)", delAll.Code, delAll.Body.String())
+	}
+	if err := env.DB.QueryRow(`SELECT COUNT(*) FROM erp_notifications`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected all notifications cleared, count=%d err=%v", count, err)
 	}
 }

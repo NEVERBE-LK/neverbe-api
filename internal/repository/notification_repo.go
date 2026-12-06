@@ -86,6 +86,36 @@ func (r *NotificationRepository) MarkERPRead(ctx context.Context, idOrRef string
 	return err
 }
 
+func (r *NotificationRepository) DeleteERPNotification(ctx context.Context, idOrRef string) error {
+	if numericID, err := strconv.ParseUint(idOrRef, 10, 64); err == nil {
+		_, err = r.db.ExecContext(
+			ctx,
+			`DELETE FROM erp_notifications WHERE ref = ? OR id = ?`,
+			idOrRef, numericID,
+		)
+		return err
+	}
+	_, err := r.db.ExecContext(
+		ctx,
+		`DELETE FROM erp_notifications WHERE ref = ?`,
+		idOrRef,
+	)
+	return err
+}
+
+func (r *NotificationRepository) DeleteAllERPNotifications(ctx context.Context, readOnly bool) (int64, error) {
+	query := `DELETE FROM erp_notifications`
+	if readOnly {
+		query = `DELETE FROM erp_notifications WHERE is_read = 1`
+	}
+	res, err := r.db.ExecContext(ctx, query)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected, nil
+}
+
 func (r *NotificationRepository) CountProcessingWebsiteOrders(ctx context.Context) (int, error) {
 	var count int
 	err := r.db.QueryRowContext(
