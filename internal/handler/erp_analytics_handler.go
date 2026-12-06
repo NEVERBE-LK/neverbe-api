@@ -201,6 +201,50 @@ func (h *ERPAnalyticsHandler) GetDailySalesSummary(c *gin.Context) {
 	response.JSON(c, http.StatusOK, data)
 }
 
+func (h *ERPAnalyticsHandler) GetCashFlowReport(c *gin.Context) {
+	from, to := defaultFromTo(c)
+	data, err := h.svc.GetCashFlowReport(c.Request.Context(), from, to)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, data)
+}
+
+func (h *ERPAnalyticsHandler) GetItemMovementReport(c *gin.Context) {
+	from, to := defaultFromTo(c)
+	stockRef := strings.TrimSpace(c.Query("stockId"))
+	search := strings.TrimSpace(c.Query("search"))
+	data, err := h.svc.GetItemMovementReport(c.Request.Context(), from, to, stockRef, search)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, data)
+}
+
+func (h *ERPAnalyticsHandler) GetExpenseReport(c *gin.Context) {
+	from, to := defaultFromTo(c)
+	category := strings.TrimSpace(c.Query("category"))
+	data, err := h.svc.GetExpenseReport(c.Request.Context(), from, to, category)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, data)
+}
+
+func (h *ERPAnalyticsHandler) GetInventoryValuationReport(c *gin.Context) {
+	stockRef := strings.TrimSpace(c.Query("stockId"))
+	search := strings.TrimSpace(c.Query("search"))
+	data, err := h.svc.GetInventoryValuationReport(c.Request.Context(), stockRef, search)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, data)
+}
+
 // ==================== AI ====================
 
 func (h *ERPAnalyticsHandler) GenerateDescription(c *gin.Context) {

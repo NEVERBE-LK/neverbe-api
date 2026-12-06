@@ -472,12 +472,16 @@ func registerERPRoutes(
 			aiGroup.POST("/suggest-attributes", analytics.SuggestAttributes)
 		}
 
-		// ERP Reports (Essential Reports: Profit & Loss, Daily Sales Summary)
+		// ERP Reports
 		reportsGroup := erpGroup.Group("/reports")
 		reportsGroup.Use(middleware.RequirePermission(db, "view_reports"))
 		{
 			reportsGroup.GET("/pnl", analytics.GetProfitLossStatement)
 			reportsGroup.GET("/sales/daily-summary", analytics.GetDailySalesSummary)
+			reportsGroup.GET("/cashflow", analytics.GetCashFlowReport)
+			reportsGroup.GET("/item-movement", analytics.GetItemMovementReport)
+			reportsGroup.GET("/expenses", analytics.GetExpenseReport)
+			reportsGroup.GET("/inventory-valuation", analytics.GetInventoryValuationReport)
 		}
 	}
 }

@@ -184,6 +184,142 @@ type SalesSummaryEnvelope struct {
 	Summary SalesSummaryTotals `json:"summary"`
 }
 
+// ==================== Cash Flow Report ====================
+
+type CashFlowSummary struct {
+	TotalInflow     float64 `json:"totalInflow"`
+	TotalOutflow    float64 `json:"totalOutflow"`
+	NetCashFlow     float64 `json:"netCashFlow"`
+	SalesInflow     float64 `json:"salesInflow"`
+	OtherInflow     float64 `json:"otherInflow"`
+	ExpenseOutflow  float64 `json:"expenseOutflow"`
+	SupplierOutflow float64 `json:"supplierOutflow"`
+	RefundOutflow   float64 `json:"refundOutflow"`
+}
+
+type CashFlowMethodRow struct {
+	Method string  `json:"method"`
+	Amount float64 `json:"amount"`
+	Count  int     `json:"count"`
+}
+
+type CashFlowDailyRow struct {
+	Date    string  `json:"date"`
+	Inflow  float64 `json:"inflow"`
+	Outflow float64 `json:"outflow"`
+	Net     float64 `json:"net"`
+}
+
+type CashFlowReport struct {
+	Period   ReportPeriod        `json:"period"`
+	Summary  CashFlowSummary     `json:"summary"`
+	ByMethod []CashFlowMethodRow `json:"byMethod"`
+	Daily    []CashFlowDailyRow  `json:"daily"`
+}
+
+// ==================== Item Movement Report ====================
+
+type ItemMovementSummary struct {
+	TotalItems    int `json:"totalItems"`
+	TotalSold     int `json:"totalSold"`
+	TotalReceived int `json:"totalReceived"`
+	TotalReturned int `json:"totalReturned"`
+	TotalAdjusted int `json:"totalAdjusted"`
+	TotalOnHand   int `json:"totalOnHand"`
+}
+
+type ItemMovementRow struct {
+	ProductRef   string `json:"productRef"`
+	ProductName  string `json:"productName"`
+	VariantRef   string `json:"variantRef"`
+	VariantName  string `json:"variantName"`
+	Size         string `json:"size"`
+	SoldQty      int    `json:"soldQty"`
+	ReceivedQty  int    `json:"receivedQty"`
+	ReturnedQty  int    `json:"returnedQty"`
+	AdjustedQty  int    `json:"adjustedQty"`
+	NetMovement  int    `json:"netMovement"`
+	CurrentStock int    `json:"currentStock"`
+}
+
+type ItemMovementReport struct {
+	Period  ReportPeriod        `json:"period"`
+	Summary ItemMovementSummary `json:"summary"`
+	Items   []ItemMovementRow   `json:"items"`
+}
+
+// ==================== Expense Breakdown Report ====================
+
+type ExpenseReportSummary struct {
+	TotalExpenses float64 `json:"totalExpenses"`
+	TotalIncome   float64 `json:"totalIncome"`
+	NetExpense    float64 `json:"netExpense"`
+	Count         int     `json:"count"`
+}
+
+type ExpenseCategoryRow struct {
+	Category string  `json:"category"`
+	Amount   float64 `json:"amount"`
+	Count    int     `json:"count"`
+	Share    float64 `json:"share"`
+}
+
+type ExpenseReportItem struct {
+	Ref         string  `json:"ref"`
+	Date        string  `json:"date"`
+	Category    string  `json:"category"`
+	Description string  `json:"description"`
+	Type        string  `json:"type"`
+	Amount      float64 `json:"amount"`
+}
+
+type ExpenseReport struct {
+	Period     ReportPeriod         `json:"period"`
+	Summary    ExpenseReportSummary `json:"summary"`
+	ByCategory []ExpenseCategoryRow `json:"byCategory"`
+	Items      []ExpenseReportItem  `json:"items"`
+}
+
+// ==================== Inventory Valuation Report ====================
+
+type InventoryValuationSummary struct {
+	TotalSKUs       int     `json:"totalSKUs"`
+	TotalUnits      int     `json:"totalUnits"`
+	TotalCostValue  float64 `json:"totalCostValue"`
+	TotalRetailVal  float64 `json:"totalRetailValue"`
+	PotentialProfit float64 `json:"potentialProfit"`
+	MarginPct       float64 `json:"marginPct"`
+}
+
+type InventoryLocationSummary struct {
+	StockRef    string  `json:"stockRef"`
+	StockName   string  `json:"stockName"`
+	Units       int     `json:"units"`
+	CostValue   float64 `json:"costValue"`
+	RetailValue float64 `json:"retailValue"`
+}
+
+type InventoryValuationItem struct {
+	ProductRef   string  `json:"productRef"`
+	ProductName  string  `json:"productName"`
+	Category     string  `json:"category"`
+	Brand        string  `json:"brand"`
+	VariantName  string  `json:"variantName"`
+	Size         string  `json:"size"`
+	StockName    string  `json:"stockName"`
+	Quantity     int     `json:"quantity"`
+	BuyingPrice  float64 `json:"buyingPrice"`
+	SellingPrice float64 `json:"sellingPrice"`
+	CostValue    float64 `json:"costValue"`
+	RetailValue  float64 `json:"retailValue"`
+}
+
+type InventoryValuationReport struct {
+	Summary    InventoryValuationSummary  `json:"summary"`
+	ByLocation []InventoryLocationSummary `json:"byLocation"`
+	Items      []InventoryValuationItem   `json:"items"`
+}
+
 // ==================== AI Request / Response ====================
 
 type GenerateDescriptionInput struct {

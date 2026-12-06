@@ -98,6 +98,10 @@ func TestDashboardReportsAndAI(t *testing.T) {
 		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=Pending",
 		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=Refunded",
 		"/api/v1/erp/reports/sales/daily-summary?from=" + today + "&to=" + today + "&status=all",
+		"/api/v1/erp/reports/cashflow?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/item-movement?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/expenses?from=" + today + "&to=" + today,
+		"/api/v1/erp/reports/inventory-valuation",
 	} {
 		if rw := env.authedGet(rp); rw.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d (%s)", rp, rw.Code, rw.Body.String())
@@ -107,7 +111,6 @@ func TestDashboardReportsAndAI(t *testing.T) {
 	// Ensure removed reports return 404
 	for _, removed := range []string{
 		"/api/v1/erp/reports/tax?from=" + today + "&to=" + today,
-		"/api/v1/erp/reports/expenses?from=" + today + "&to=" + today,
 		"/api/v1/erp/reports/customers?from=" + today + "&to=" + today,
 		"/api/v1/erp/reports/cash/cashflow?from=" + today + "&to=" + today,
 		"/api/v1/erp/reports/sales-overview",
