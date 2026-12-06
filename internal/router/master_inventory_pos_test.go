@@ -220,6 +220,38 @@ func TestERPInventoryAndProcurementFlows(t *testing.T) {
 	env.t.Cleanup(func() {
 		_, _ = env.DB.Exec(`DELETE FROM inventory_adjustments WHERE ref = ?`, adjID)
 	})
+
+	// Test mixed-type adjustment (multiple items with distinct types in one document)
+	mixW := env.authedMultipartData(http.MethodPost, "/api/v1/erp/inventory/adjustments", map[string]any{
+		"reason": "Mixed count & damage test",
+		"status": "SUBMITTED",
+		"items": []map[string]any{
+			{"type": "add", "productId": prodRef, "productName": "Test Shoe", "variantId": "v1", "size": "42", "quantity": 4, "stockId": stockRef},
+			{"type": "damage", "productId": prodRef, "productName": "Test Shoe", "variantId": "v1", "size": "42", "quantity": 1, "stockId": stockRef},
+		},
+	})
+	if mixW.Code != http.StatusCreated {
+		t.Fatalf("CreateAdjustment mixed failed: %d (%s)", mixW.Code, mixW.Body.String())
+	}
+	var mixObj map[string]any
+	_ = json.Unmarshal(mixW.Body.Bytes(), &mixObj)
+	mixID, _ := mixObj["id"].(string)
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM inventory_adjustments WHERE ref = ?`, mixID)
+	})
+	if mixObj["type"] != "mixed" {
+		t.Fatalf("expected adjustment type 'mixed', got %v", mixObj["type"])
+	}
+	appW := env.authedMultipartData(http.MethodPatch, "/api/v1/erp/inventory/adjustments/"+mixID+"/status", map[string]any{
+		"status": "APPROVED",
+	})
+	if appW.Code != http.StatusOK {
+		t.Fatalf("Approve mixed adjustment failed: %d (%s)", appW.Code, appW.Body.String())
+	}
+	mixChkW := env.authedGet("/api/v1/erp/inventory/check-quantity?productId=" + prodRef + "&variantId=v1&size=42&stockId=" + stockRef)
+	if mixChkW.Code != http.StatusOK || !strings.Contains(mixChkW.Body.String(), `"quantity":15`) {
+		t.Fatalf("expected stock quantity 15 after +4 add and -1 damage, got %d %s", mixChkW.Code, mixChkW.Body.String())
+	}
 }
 
 func TestPOSCartOrdersExchangesAndPettyCash(t *testing.T) {

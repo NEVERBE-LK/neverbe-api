@@ -428,10 +428,52 @@ func (s *InventoryService) GetAdjustment(ctx context.Context, ref string) (*doma
 	return a, nil
 }
 
+func isValidAdjustmentType(t string) bool {
+	switch t {
+	case "add", "remove", "damage", "return", "transfer":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *InventoryService) CreateAdjustment(ctx context.Context, input domain.InventoryAdjustment, userRef, userName string) (*domain.InventoryAdjustment, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
+	if len(input.Items) == 0 {
+		return nil, apperror.BadRequest("At least one adjustment item is required")
+	}
+
+	fallbackType := strings.ToLower(strings.TrimSpace(input.Type))
+	seenTypes := make(map[string]bool)
+	var firstType string
+	for i := range input.Items {
+		itemType := strings.ToLower(strings.TrimSpace(input.Items[i].Type))
+		if itemType == "" {
+			itemType = fallbackType
+		}
+		if !isValidAdjustmentType(itemType) {
+			return nil, apperror.BadRequest(fmt.Sprintf("Invalid adjustment type for item %d", i+1))
+		}
+		if itemType == "transfer" && strings.TrimSpace(input.Items[i].DestinationStockID) == "" {
+			return nil, apperror.BadRequest(fmt.Sprintf("Destination stock location is required for transfer item %d", i+1))
+		}
+		input.Items[i].Type = itemType
+		if !seenTypes[itemType] {
+			seenTypes[itemType] = true
+			if firstType == "" {
+				firstType = itemType
+			}
+		}
+	}
+
+	if len(seenTypes) > 1 {
+		input.Type = "mixed"
+	} else if firstType != "" {
+		input.Type = firstType
+	}
+
 	if input.Status == "" {
 		input.Status = "DRAFT"
 	}

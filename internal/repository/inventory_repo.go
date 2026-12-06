@@ -1071,8 +1071,9 @@ func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size in
 	clauses := []string{"1=1"}
 	args := make([]any, 0)
 	if adjType != "" {
-		clauses = append(clauses, "type = ?")
-		args = append(args, adjType)
+		normType := strings.ToLower(strings.TrimSpace(adjType))
+		clauses = append(clauses, "(LOWER(type) = ? OR EXISTS (SELECT 1 FROM inventory_adjustment_items iai WHERE iai.adjustment_id = inventory_adjustments.id AND LOWER(COALESCE(iai.type,'')) = ?))")
+		args = append(args, normType, normType)
 	}
 	if status != "" {
 		clauses = append(clauses, "status = ?")
@@ -1138,7 +1139,7 @@ func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size in
 
 	itemRows, err := r.db.QueryContext(
 		ctx,
-		`SELECT adjustment_id, product_ref, COALESCE(product_name,''), COALESCE(variant_ref,''), COALESCE(variant_name,''), COALESCE(size,''), quantity, COALESCE(stock_ref,''), COALESCE(stock_name,''), COALESCE(destination_stock_ref,''), COALESCE(destination_stock_name,'')
+		`SELECT adjustment_id, COALESCE(type,''), product_ref, COALESCE(product_name,''), COALESCE(variant_ref,''), COALESCE(variant_name,''), COALESCE(size,''), quantity, COALESCE(stock_ref,''), COALESCE(stock_name,''), COALESCE(destination_stock_ref,''), COALESCE(destination_stock_name,'')
 		 FROM inventory_adjustment_items WHERE adjustment_id IN (`+placeholders(len(idArgs))+`) ORDER BY id ASC`,
 		idArgs...,
 	)
@@ -1149,7 +1150,10 @@ func (r *InventoryRepository) ListAdjustments(ctx context.Context, page, size in
 	for itemRows.Next() {
 		var adjID uint64
 		var it domain.AdjustmentItem
-		if itemRows.Scan(&adjID, &it.ProductID, &it.ProductName, &it.VariantID, &it.VariantName, &it.Size, &it.Quantity, &it.StockID, &it.StockName, &it.DestinationStockID, &it.DestinationStockName) == nil {
+		if itemRows.Scan(&adjID, &it.Type, &it.ProductID, &it.ProductName, &it.VariantID, &it.VariantName, &it.Size, &it.Quantity, &it.StockID, &it.StockName, &it.DestinationStockID, &it.DestinationStockName) == nil {
+			if it.Type == "" {
+				it.Type = list[idMap[adjID]].Type
+			}
 			list[idMap[adjID]].Items = append(list[idMap[adjID]].Items, it)
 		}
 	}
@@ -1208,7 +1212,7 @@ func (r *InventoryRepository) ListAdjustmentByWhere(ctx context.Context, where s
 	}
 	itemRows, err := r.db.QueryContext(
 		ctx,
-		`SELECT product_ref, COALESCE(product_name,''), COALESCE(variant_ref,''), COALESCE(variant_name,''), COALESCE(size,''), quantity, COALESCE(stock_ref,''), COALESCE(stock_name,''), COALESCE(destination_stock_ref,''), COALESCE(destination_stock_name,'')
+		`SELECT COALESCE(type,''), product_ref, COALESCE(product_name,''), COALESCE(variant_ref,''), COALESCE(variant_name,''), COALESCE(size,''), quantity, COALESCE(stock_ref,''), COALESCE(stock_name,''), COALESCE(destination_stock_ref,''), COALESCE(destination_stock_name,'')
 		 FROM inventory_adjustment_items WHERE adjustment_id = ? ORDER BY id ASC`,
 		adjID,
 	)
@@ -1218,7 +1222,10 @@ func (r *InventoryRepository) ListAdjustmentByWhere(ctx context.Context, where s
 	defer itemRows.Close()
 	for itemRows.Next() {
 		var it domain.AdjustmentItem
-		if itemRows.Scan(&it.ProductID, &it.ProductName, &it.VariantID, &it.VariantName, &it.Size, &it.Quantity, &it.StockID, &it.StockName, &it.DestinationStockID, &it.DestinationStockName) == nil {
+		if itemRows.Scan(&it.Type, &it.ProductID, &it.ProductName, &it.VariantID, &it.VariantName, &it.Size, &it.Quantity, &it.StockID, &it.StockName, &it.DestinationStockID, &it.DestinationStockName) == nil {
+			if it.Type == "" {
+				it.Type = list[0].Type
+			}
 			list[0].Items = append(list[0].Items, it)
 		}
 	}
@@ -1245,11 +1252,15 @@ func (r *InventoryRepository) CreateAdjustment(ctx context.Context, a domain.Inv
 			return err
 		}
 		for _, it := range a.Items {
+			itemType := strings.ToLower(strings.TrimSpace(it.Type))
+			if itemType == "" {
+				itemType = a.Type
+			}
 			if _, err := tx.ExecContext(
 				ctx,
-				`INSERT INTO inventory_adjustment_items (adjustment_id, product_ref, product_name, variant_ref, variant_name, size, quantity, stock_ref, stock_name, destination_stock_ref, destination_stock_name)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				adjID, it.ProductID, emptyToNull(it.ProductName), emptyToNull(it.VariantID), emptyToNull(it.VariantName),
+				`INSERT INTO inventory_adjustment_items (adjustment_id, type, product_ref, product_name, variant_ref, variant_name, size, quantity, stock_ref, stock_name, destination_stock_ref, destination_stock_name)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				adjID, emptyToNull(itemType), it.ProductID, emptyToNull(it.ProductName), emptyToNull(it.VariantID), emptyToNull(it.VariantName),
 				emptyToNull(it.Size), it.Quantity, emptyToNull(it.StockID), emptyToNull(it.StockName),
 				emptyToNull(it.DestinationStockID), emptyToNull(it.DestinationStockName),
 			); err != nil {
@@ -1296,7 +1307,7 @@ func (r *InventoryRepository) UpdateAdjustmentStatus(ctx context.Context, ref, s
 		if status == "APPROVED" || status == "COMPLETED" {
 			rows, err := tx.QueryContext(
 				ctx,
-				`SELECT product_ref, COALESCE(variant_ref,''), COALESCE(size,''), quantity, COALESCE(stock_ref,''), COALESCE(destination_stock_ref,'')
+				`SELECT COALESCE(type,''), product_ref, COALESCE(variant_ref,''), COALESCE(size,''), quantity, COALESCE(stock_ref,''), COALESCE(destination_stock_ref,'')
 				 FROM inventory_adjustment_items WHERE adjustment_id = ?`,
 				adjID,
 			)
@@ -1306,7 +1317,7 @@ func (r *InventoryRepository) UpdateAdjustmentStatus(ctx context.Context, ref, s
 			var items []domain.AdjustmentItem
 			for rows.Next() {
 				var it domain.AdjustmentItem
-				if rows.Scan(&it.ProductID, &it.VariantID, &it.Size, &it.Quantity, &it.StockID, &it.DestinationStockID) == nil {
+				if rows.Scan(&it.Type, &it.ProductID, &it.VariantID, &it.Size, &it.Quantity, &it.StockID, &it.DestinationStockID) == nil {
 					items = append(items, it)
 				}
 			}
@@ -1318,11 +1329,16 @@ func (r *InventoryRepository) UpdateAdjustmentStatus(ctx context.Context, ref, s
 }
 
 func applyAdjustmentItemsTx(ctx context.Context, tx *sql.Tx, adjType string, items []domain.AdjustmentItem) error {
+	fallbackType := strings.ToLower(strings.TrimSpace(adjType))
 	for _, it := range items {
 		if it.Quantity <= 0 {
 			continue
 		}
-		switch adjType {
+		effType := strings.ToLower(strings.TrimSpace(it.Type))
+		if effType == "" {
+			effType = fallbackType
+		}
+		switch effType {
 		case "add", "return":
 			if err := UpsertStockDeltaTx(ctx, tx, it.ProductID, it.VariantID, it.Size, it.StockID, it.Quantity); err != nil {
 				return err

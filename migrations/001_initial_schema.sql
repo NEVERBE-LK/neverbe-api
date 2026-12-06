@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS `spammers` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================
--- 2. CATALOG & REVIEWS (9 tables)
+-- 2. CATALOG (8 tables)
 -- ============================================================
 
 CREATE TABLE IF NOT EXISTS `brands` (
@@ -250,34 +250,6 @@ CREATE TABLE IF NOT EXISTS `combo_items` (
   KEY `idx_combo_items_product` (`product_id`),
   CONSTRAINT `fk_combo_items_combo` FOREIGN KEY (`combo_id`) REFERENCES `combo_products` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_combo_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `reviews` (
-  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  `ref` VARCHAR(64) NOT NULL,
-  `product_id` BIGINT UNSIGNED NULL,
-  `product_ref` VARCHAR(64) NULL,
-  `user_id` BIGINT UNSIGNED NULL,
-  `user_ref` VARCHAR(64) NULL,
-  `user_name` VARCHAR(150) NOT NULL DEFAULT 'Customer',
-  `rating` TINYINT UNSIGNED NOT NULL DEFAULT 5,
-  `review` TEXT NULL,
-  `images` JSON NULL,
-  `source` VARCHAR(24) NOT NULL DEFAULT 'WEB',
-  `external_id` VARCHAR(255) NULL,
-  `status` VARCHAR(24) NOT NULL DEFAULT 'PENDING',
-  `is_deleted` TINYINT(1) NOT NULL DEFAULT 0,
-  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_reviews_ref` (`ref`),
-  KEY `idx_reviews_product_status` (`product_id`, `status`, `is_deleted`),
-  KEY `idx_reviews_product_ref` (`product_ref`),
-  KEY `idx_reviews_user` (`user_id`),
-  KEY `idx_reviews_external_id` (`external_id`),
-  CONSTRAINT `fk_reviews_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_reviews_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `chk_reviews_rating` CHECK (`rating` BETWEEN 1 AND 5)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================
@@ -457,6 +429,7 @@ CREATE TABLE IF NOT EXISTS `inventory_adjustments` (
 CREATE TABLE IF NOT EXISTS `inventory_adjustment_items` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   `adjustment_id` BIGINT UNSIGNED NOT NULL,
+  `type` VARCHAR(24) NULL,
   `product_ref` VARCHAR(64) NOT NULL,
   `product_name` VARCHAR(200) NULL,
   `variant_ref` VARCHAR(64) NULL,
@@ -1088,16 +1061,6 @@ CREATE TABLE IF NOT EXISTS `erp_notifications` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_erp_notifications_ref` (`ref`),
   KEY `idx_erp_notifications_read_created` (`is_read`, `created_at`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `sync_metadata` (
-  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  `ref` VARCHAR(64) NOT NULL,
-  `is_syncing` TINYINT(1) NOT NULL DEFAULT 0,
-  `last_sync_at` DATETIME(3) NULL,
-  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_sync_metadata_ref` (`ref`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;

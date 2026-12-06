@@ -643,7 +643,7 @@ func (r *AnalyticsRepository) GetItemMovement(
 	}
 
 	// 4. Stock Adjustments
-	adjQuery := `SELECT ai.product_ref, COALESCE(MAX(ai.product_name),''), COALESCE(ai.variant_ref,''), COALESCE(MAX(ai.variant_name),''), COALESCE(ai.size,''), UPPER(COALESCE(a.type,'')), COALESCE(SUM(ai.quantity),0)
+	adjQuery := `SELECT ai.product_ref, COALESCE(MAX(ai.product_name),''), COALESCE(ai.variant_ref,''), COALESCE(MAX(ai.variant_name),''), COALESCE(ai.size,''), UPPER(COALESCE(NULLIF(ai.type,''), a.type, '')) AS eff_type, COALESCE(SUM(ai.quantity),0)
 		FROM inventory_adjustment_items ai
 		JOIN inventory_adjustments a ON a.id = ai.adjustment_id
 		WHERE COALESCE(a.approved_at, a.created_at) >= ? AND COALESCE(a.approved_at, a.created_at) <= ?
@@ -653,7 +653,7 @@ func (r *AnalyticsRepository) GetItemMovement(
 		adjQuery += ` AND ai.stock_ref = ?`
 		adjArgs = append(adjArgs, stockRef)
 	}
-	adjQuery += ` GROUP BY ai.product_ref, ai.variant_ref, ai.size, a.type`
+	adjQuery += ` GROUP BY ai.product_ref, ai.variant_ref, ai.size, eff_type`
 	if rows, err := r.db.QueryContext(ctx, adjQuery, adjArgs...); err != nil {
 		return nil, err
 	} else {

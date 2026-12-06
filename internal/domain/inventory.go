@@ -109,6 +109,7 @@ type GRN struct {
 
 // AdjustmentItem represents a stock adjustment item in `inventory_adjustment_items`.
 type AdjustmentItem struct {
+	Type                 string `json:"type,omitempty"`
 	ProductID            string `json:"productId"`
 	ProductName          string `json:"productName"`
 	VariantID            string `json:"variantId,omitempty"`
