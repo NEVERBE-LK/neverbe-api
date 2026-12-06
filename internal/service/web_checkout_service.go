@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -234,14 +235,66 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 	if err := s.requireRepos(); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(o.OrderID) == "" {
+	o.OrderID = strings.TrimSpace(o.OrderID)
+	if o.OrderID == "" {
 		return nil, apperror.BadRequest("Order ID is required")
 	}
 	if len(o.Items) == 0 {
 		return nil, apperror.BadRequest("Order items are required")
 	}
+	for _, it := range o.Items {
+		if strings.TrimSpace(it.ItemID) == "" || it.Quantity <= 0 {
+			return nil, apperror.BadRequest("Each order item must specify a valid product and positive quantity")
+		}
+	}
+	if exists, err := s.orderRepo.OrderExists(ctx, o.OrderID); err == nil && exists {
+		return nil, apperror.Conflict("Order already exists. Please refresh checkout and try again.")
+	}
+
+	// Clear all client-supplied settlement, pricing, discount, fee, and risk fields;
+	// every financial and lifecycle value below is computed authoritatively on the server.
+	o.PaymentID = ""
+	o.PaymentStatus = domain.PaymentStatusPending
+	o.PaidAmount = 0
+	o.RefundedAmount = 0
+	o.NetTotal = 0
+	o.BalanceDue = 0
+	o.InvoiceLocked = false
+	o.DeliveryFeePrepaid = false
+	o.DeliveryFeeTxnID = ""
+	o.Total = 0
+	o.Fee = 0
+	o.TransactionFeeCharge = 0
+	o.ShippingFee = 0
+	o.Discount = 0
+	o.CouponDiscount = 0
+	o.PromotionDiscount = 0
+	o.AppliedCouponID = ""
+	o.AppliedPromotionID = ""
+	o.AppliedPromotionIDs = nil
+	o.RiskStatus = ""
+	o.IPQSFraudScore = nil
+	o.IPQSRiskLevel = ""
+	o.IPQSLineType = ""
+	o.IPQSReasons = nil
+
+	pmID, pmName, customerFeePct, merchantFeePct, err := s.resolveWebsitePaymentMethod(ctx, o.PaymentMethodID, o.PaymentMethod)
+	if err != nil {
+		return nil, err
+	}
+	o.PaymentMethodID = pmID
+	o.PaymentMethod = pmName
 
 	isCOD := isCODOrder(o)
+	if !isCOD && s.cfg.IsProduction() {
+		switch {
+		case isPayHereOrder(o) && (s.cfg.PayHereMerchantID == "" || s.cfg.PayHereSecret == ""):
+			return nil, apperror.ServiceUnavailable("PayHere gateway is not configured")
+		case isKokoOrder(o) && (s.cfg.KokoMerchantID == "" || s.cfg.KokoAPIKey == "" || s.cfg.KokoPrivateKey == ""):
+			return nil, apperror.ServiceUnavailable("Koko gateway is not configured")
+		}
+	}
+
 	userPhone := ""
 	if o.Customer != nil {
 		userPhone = o.Customer.Phone
@@ -279,11 +332,16 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		o.UserID = &u
 	}
 
-	// Fetch catalog products for authoritative price, weight, and buyingPrice
+	// Fetch catalog products for authoritative price, variant, discount, weight, and buyingPrice
+	refSet := make(map[string]struct{}, len(o.Items))
 	pRefs := make([]string, 0, len(o.Items))
 	for _, it := range o.Items {
-		if it.ItemID != "" {
-			pRefs = append(pRefs, it.ItemID)
+		ref := strings.TrimSpace(it.ItemID)
+		if ref != "" {
+			if _, seen := refSet[ref]; !seen {
+				refSet[ref] = struct{}{}
+				pRefs = append(pRefs, ref)
+			}
 		}
 	}
 	prods, err := s.catalogRepo.FindProductsByRefs(ctx, pRefs, false)
@@ -295,47 +353,37 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		prodMap[p.ID] = p
 	}
 
-	cartItems := make([]domain.CartCheckItem, 0, len(o.Items))
-	var serverCartTotal, totalWeightKg float64
-	for idx := range o.Items {
-		it := &o.Items[idx]
-		if prod, ok := prodMap[it.ItemID]; ok {
-			if prod.BuyingPrice != nil {
-				it.BuyingPrice = *prod.BuyingPrice
-			}
-			unitPrice := prod.SellingPrice
-			if unitPrice <= 0 {
-				unitPrice = it.Price
-			}
-			w := prod.Weight
-			if w <= 0 {
-				w = 1000
-			}
-			totalWeightKg += (w / 1000.0) * float64(it.Quantity)
-			serverCartTotal += unitPrice*float64(it.Quantity) - it.Discount
-			cartItems = append(cartItems, domain.CartCheckItem{
-				ItemID:    it.ItemID,
-				ProductID: it.ItemID,
-				VariantID: it.VariantID,
-				Quantity:  it.Quantity,
-				Price:     unitPrice,
-				Discount:  it.Discount,
-				Category:  prod.Category,
-				Brand:     prod.Brand,
-			})
-		} else {
-			serverCartTotal += it.Price*float64(it.Quantity) - it.Discount
-			totalWeightKg += float64(it.Quantity)
-			cartItems = append(cartItems, domain.CartCheckItem{
-				ItemID:    it.ItemID,
-				ProductID: it.ItemID,
-				VariantID: it.VariantID,
-				Quantity:  it.Quantity,
-				Price:     it.Price,
-				Discount:  it.Discount,
-			})
-		}
+	if err := s.resolveAuthoritativeOrderItems(ctx, o.Items, prodMap); err != nil {
+		return nil, err
 	}
+
+	cartItems := make([]domain.CartCheckItem, 0, len(o.Items))
+	var rawSubtotal, itemDiscountTotal, serverCartTotal, totalWeightKg float64
+	var totalUnits int
+	hasComboItems := false
+	for _, it := range o.Items {
+		prod := prodMap[it.ItemID]
+		if it.IsComboItem {
+			hasComboItems = true
+		}
+		lineGross := round2(it.Price * float64(it.Quantity))
+		rawSubtotal += lineGross
+		itemDiscountTotal += it.Discount
+		serverCartTotal += math.Max(0, lineGross-it.Discount)
+		totalUnits += it.Quantity
+		totalWeightKg += (it.Weight / 1000.0) * float64(it.Quantity)
+		cartItems = append(cartItems, domain.CartCheckItem{
+			ItemID:    it.ItemID,
+			ProductID: it.ItemID,
+			VariantID: it.VariantID,
+			Quantity:  it.Quantity,
+			Price:     it.Price,
+			Discount:  it.Discount,
+			Category:  prod.Category,
+			Brand:     prod.Brand,
+		})
+	}
+	serverCartTotal = round2(serverCartTotal)
 
 	var userIDStr string
 	if o.UserID != nil {
@@ -349,6 +397,7 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 
 	// Validate optional coupon
 	var couponDisc float64
+	freeShipping := false
 	if strings.TrimSpace(o.CouponCode) != "" && s.mktSvc != nil {
 		chkUser := userIDStr
 		if chkUser == "" {
@@ -364,42 +413,50 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		couponDisc = res.Discount
 		if res.Coupon != nil {
 			o.AppliedCouponID = res.Coupon.ID
+			o.CouponCode = res.Coupon.Code
+			if strings.EqualFold(res.Coupon.DiscountType, "FREE_SHIPPING") {
+				freeShipping = true
+			}
 		}
 	}
 
-	// Calculate active automatic promotions
+	// Calculate active automatic promotions (not stacked with bundle deals)
 	var promoDisc float64
 	var promoIDs []string
-	if s.mktSvc != nil {
+	if !hasComboItems && s.mktSvc != nil {
 		promoDisc, promoIDs, _ = s.mktSvc.CalculateCartDiscount(ctx, cartItems, serverCartTotal)
 	}
+	couponDisc = round2(math.Min(couponDisc, serverCartTotal))
+	promoDisc = round2(math.Min(promoDisc, math.Max(0, serverCartTotal-couponDisc)))
+
 	o.CouponDiscount = couponDisc
 	o.PromotionDiscount = promoDisc
 	o.AppliedPromotionIDs = promoIDs
 	if len(promoIDs) > 0 {
 		o.AppliedPromotionID = promoIDs[0]
 	}
-	combined := couponDisc + promoDisc
-	if combined > o.Discount {
-		o.Discount = combined
-	}
+	o.Discount = round2(itemDiscountTotal + couponDisc + promoDisc)
 
-	// Shipping calculation from DB rules (unless already supplied / free shipping rule)
-	if rules, err := s.settingsRepo.ListShippingRules(ctx, true); err == nil && len(rules) > 0 {
-		for _, r := range rules {
-			if totalWeightKg >= r.MinWeight && totalWeightKg < r.MaxWeight {
-				if r.IsIncremental && r.BaseWeight != nil && r.PerKgRate != nil {
-					extraKg := math.Ceil(math.Max(0, totalWeightKg-*r.BaseWeight))
-					o.ShippingFee = r.Rate + extraKg*(*r.PerKgRate)
-				} else {
-					o.ShippingFee = r.Rate
-				}
-				break
-			}
-		}
+	// Authoritative shipping calculation from active DB weight rules (or free shipping coupon)
+	shipFee, err := CalculateShippingWithRepo(ctx, s.settingsRepo, totalWeightKg, totalUnits)
+	if err != nil {
+		return nil, err
 	}
+	if freeShipping {
+		shipFee = 0
+	}
+	o.ShippingFee = round2(shipFee)
+
+	// Authoritative payment fee, merchant fee, and order total
+	netItems := math.Max(0, serverCartTotal-couponDisc-promoDisc)
+	taxableBase := netItems + o.ShippingFee
+	o.Fee = round2(taxableBase * (customerFeePct / 100.0))
+	o.Total = round2(taxableBase + o.Fee)
+	o.NetTotal = o.Total
+	o.TransactionFeeCharge = round2(o.Total * (merchantFeePct / 100.0))
 
 	// Authoritative server-side in-house fraud risk scoring for COD orders
+	o.RiskStatus = "NORMAL"
 	if isCOD && s.fraud != nil && o.Customer != nil {
 		parts := strings.Fields(strings.TrimSpace(o.Customer.Name))
 		firstName, lastName := "", ""
@@ -436,24 +493,18 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		}, 50)
 		serverScoreInt, _ := riskRes["fraudScore"].(int)
 		serverScore := float64(serverScoreInt)
-		if o.IPQSFraudScore == nil || serverScore >= *o.IPQSFraudScore {
-			o.IPQSFraudScore = &serverScore
-			if rl, _ := riskRes["riskLevel"].(string); rl != "" {
-				o.IPQSRiskLevel = rl
-			}
-			if lt, _ := riskRes["lineType"].(string); lt != "" {
-				o.IPQSLineType = lt
-			}
-			if rs := extractStrings(riskRes["reasons"]); len(rs) > 0 {
-				o.IPQSReasons = rs
-			}
+		o.IPQSFraudScore = &serverScore
+		if rl, _ := riskRes["riskLevel"].(string); rl != "" {
+			o.IPQSRiskLevel = rl
+		}
+		if lt, _ := riskRes["lineType"].(string); lt != "" {
+			o.IPQSLineType = lt
+		}
+		if rs := extractStrings(riskRes["reasons"]); len(rs) > 0 {
+			o.IPQSReasons = rs
 		}
 		if highRisk, _ := riskRes["isHighRisk"].(bool); highRisk {
 			o.RiskStatus = "HIGH_RISK"
-		} else if strings.TrimSpace(o.RiskStatus) == "" {
-			if rl, _ := riskRes["riskLevel"].(string); rl != "" {
-				o.RiskStatus = rl
-			}
 		}
 	}
 
@@ -468,17 +519,16 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		trackingUser = "guest"
 	}
 
-	// Set canonical initial lifecycle status based on payment/risk state:
-	// - Paid or verified normal COD -> Processing (ready to pick/pack)
-	// - Unpaid IPG or High-Risk COD awaiting prepaid delivery fee -> Pending
-	payLowerPre := strings.ToLower(strings.TrimSpace(o.PaymentStatus))
-	isPaidPre := payLowerPre == "paid" || payLowerPre == "completed"
-	isHighRiskPendingPre := isCOD && strings.EqualFold(o.RiskStatus, "HIGH_RISK") && !o.DeliveryFeePrepaid
-	if isPaidPre || (isCOD && !isHighRiskPendingPre) {
+	// Set canonical initial lifecycle status based on authoritative payment/risk state:
+	// - Verified normal COD -> Processing (ready to pick/pack)
+	// - Unpaid IPG (PayHere/Koko) or High-Risk COD awaiting prepaid delivery fee -> Pending
+	isHighRiskPendingPre := isCOD && strings.EqualFold(o.RiskStatus, "HIGH_RISK")
+	if isCOD && !isHighRiskPendingPre {
 		o.Status = domain.OrderStatusProcessing
 	} else {
 		o.Status = domain.OrderStatusPending
 	}
+	o.PaymentStatus = domain.PaymentStatusPending
 
 	created, err := s.orderRepo.CreateWebsiteOrderTx(ctx, o, trackingUser)
 	if err != nil {
@@ -489,13 +539,11 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		_ = s.settingsRepo.ConsumeLatestOTP(ctx, normPhone)
 	}
 
-	payLower := strings.ToLower(created.PaymentStatus)
-	isPaid := payLower == "paid" || payLower == "completed"
 	isHighRiskPendingCOD := isCOD && strings.EqualFold(created.RiskStatus, "HIGH_RISK") && !created.DeliveryFeePrepaid
-	shouldNotify := (isCOD && !isHighRiskPendingCOD) || (!isCOD && isPaid)
+	shouldNotify := isCOD && !isHighRiskPendingCOD
 
 	if shouldNotify {
-		s.notifyNewOrder(created, isPaid, isCOD)
+		s.notifyNewOrder(created, false, true)
 	}
 	if isCOD && !isHighRiskPendingCOD {
 		go s.SendOrderConfirmation(created.OrderID)
@@ -503,15 +551,430 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 	return created, nil
 }
 
-// ==================== IPG Payment Settlement ====================
+type fallbackMethodDef struct {
+	paymentID   string
+	name        string
+	customerFee float64
+	merchantFee float64
+}
+
+var defaultWebsitePaymentMethods = []fallbackMethodDef{
+	{paymentID: "pm-001", name: "CASH ON DELIVERY", customerFee: 0, merchantFee: 0},
+	{paymentID: "pm-003", name: "PAYHERE", customerFee: 3.5, merchantFee: 3.3},
+	{paymentID: "pm-006", name: "KOKO", customerFee: 13.5, merchantFee: 12},
+}
+
+func paymentMethodMatches(reqID, reqName, candID, candName string) bool {
+	if reqID != "" && strings.EqualFold(strings.TrimSpace(reqID), strings.TrimSpace(candID)) {
+		return true
+	}
+	n := strings.ToLower(strings.TrimSpace(reqName))
+	cn := strings.ToLower(strings.TrimSpace(candName))
+	if n == "" {
+		return false
+	}
+	if n == cn {
+		return true
+	}
+	if (n == "cod" || strings.Contains(n, "cash on delivery")) && (cn == "cod" || strings.Contains(cn, "cash on delivery")) {
+		return true
+	}
+	if strings.Contains(n, "payhere") && strings.Contains(cn, "payhere") {
+		return true
+	}
+	if strings.Contains(n, "koko") && strings.Contains(cn, "koko") {
+		return true
+	}
+	return false
+}
+
+func (s *WebCheckoutService) resolveWebsitePaymentMethod(ctx context.Context, reqID, reqName string) (string, string, float64, float64, error) {
+	methods, err := s.orderRepo.FindPaymentMethodsByChannel(ctx, "Website")
+	if err != nil {
+		return "", "", 0, 0, apperror.Internal("Failed to load payment methods", err)
+	}
+	if len(methods) > 0 {
+		for _, m := range methods {
+			candID, _ := m["paymentId"].(string)
+			candName, _ := m["name"].(string)
+			if paymentMethodMatches(reqID, reqName, candID, candName) {
+				custFee, _ := m["customerFee"].(float64)
+				merchFee, _ := m["fee"].(float64)
+				return candID, candName, custFee, merchFee, nil
+			}
+		}
+		return "", "", 0, 0, apperror.BadRequest("Selected payment method is invalid or unavailable for website checkout")
+	}
+	for _, fb := range defaultWebsitePaymentMethods {
+		if paymentMethodMatches(reqID, reqName, fb.paymentID, fb.name) {
+			return fb.paymentID, fb.name, fb.customerFee, fb.merchantFee, nil
+		}
+	}
+	return "", "", 0, 0, apperror.BadRequest("Selected payment method is invalid or unavailable for website checkout")
+}
+
+func (s *WebCheckoutService) resolveAuthoritativeOrderItems(ctx context.Context, items []domain.OrderItem, prodMap map[string]domain.Product) error {
+	comboGroups := make(map[string][]int)
+
+	for idx := range items {
+		it := &items[idx]
+		it.ItemID = strings.TrimSpace(it.ItemID)
+		it.VariantID = strings.TrimSpace(it.VariantID)
+		it.ComboID = strings.TrimSpace(it.ComboID)
+
+		prod, ok := prodMap[it.ItemID]
+		if !ok || prod.IsDeleted || !prod.Status {
+			label := firstNonEmpty(strings.TrimSpace(it.Name), it.ItemID)
+			return apperror.BadRequest(fmt.Sprintf("Item %q is no longer available — please remove it from your bag and re-add current items.", label))
+		}
+
+		var matchedVariant *domain.ProductVariant
+		if it.VariantID != "" {
+			for vIdx := range prod.Variants {
+				v := &prod.Variants[vIdx]
+				if strings.EqualFold(v.VariantID, it.VariantID) && !v.IsDeleted && v.Status {
+					matchedVariant = v
+					break
+				}
+			}
+			if matchedVariant == nil {
+				return apperror.BadRequest(fmt.Sprintf("Selected option for %q is no longer available — please remove it from your bag and re-add.", prod.Name))
+			}
+			it.VariantID = matchedVariant.VariantID
+			if strings.TrimSpace(matchedVariant.VariantName) != "" {
+				it.VariantName = matchedVariant.VariantName
+			}
+		}
+
+		if prod.BuyingPrice != nil {
+			it.BuyingPrice = *prod.BuyingPrice
+		} else {
+			it.BuyingPrice = 0
+		}
+		it.Name = prod.Name
+		it.Category = prod.Category
+		it.Brand = prod.Brand
+		w := prod.Weight
+		if w <= 0 {
+			w = 1000
+		}
+		it.Weight = w
+		it.Price = round2(prod.SellingPrice)
+
+		if matchedVariant != nil && len(matchedVariant.Images) > 0 && strings.TrimSpace(matchedVariant.Images[0].URL) != "" {
+			it.Thumbnail = matchedVariant.Images[0].URL
+		} else if strings.TrimSpace(prod.Thumbnail.URL) != "" {
+			it.Thumbnail = prod.Thumbnail.URL
+		}
+
+		if it.IsComboItem && it.ComboID != "" {
+			comboGroups[it.ComboID] = append(comboGroups[it.ComboID], idx)
+		} else {
+			it.ComboID = ""
+			it.ComboName = ""
+			it.IsComboItem = false
+			if strings.TrimSpace(it.ItemType) == "" {
+				it.ItemType = "product"
+			}
+			lineGross := round2(it.Price * float64(it.Quantity))
+			if prod.Discount > 0 {
+				disc := math.Round(((prod.Discount/100.0)*it.Price*float64(it.Quantity))/10.0) * 10.0
+				it.Discount = round2(math.Min(lineGross, math.Max(0, disc)))
+			} else {
+				it.Discount = 0
+			}
+		}
+	}
+
+	if len(comboGroups) > 0 && s.mktSvc == nil {
+		return apperror.BadRequest("Bundle pricing service is unavailable")
+	}
+
+	now := time.Now().UTC()
+	for comboID, indices := range comboGroups {
+		combo, err := s.mktSvc.GetCombo(ctx, comboID)
+		if err != nil {
+			return apperror.BadRequest("One of the bundle offers in your bag is no longer available.")
+		}
+		if combo.IsDeleted || !combo.IsActive {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q is no longer active.", combo.Name))
+		}
+		if st, ok := parseISOOrDate(combo.StartDate); ok && now.Before(st) {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q is not active yet.", combo.Name))
+		}
+		if en, ok := parseISOOrDate(combo.EndDate); ok && now.After(endOfDayUTC(en)) {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q has expired.", combo.Name))
+		}
+		if err := validateComboItemsAndApplyPricing(items, indices, combo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateComboItemsAndApplyPricing(items []domain.OrderItem, indices []int, combo *domain.ComboProduct) error {
+	itemRules := make(map[string]domain.ComboItem, len(combo.Items))
+	for _, ci := range combo.Items {
+		itemRules[ci.ProductID] = ci
+	}
+
+	foundQtyByProd := make(map[string]int, len(indices))
+	var groupGross float64
+	for _, idx := range indices {
+		it := &items[idx]
+		rule, ok := itemRules[it.ItemID]
+		if !ok {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q does not include %q.", combo.Name, it.Name))
+		}
+		if strings.EqualFold(rule.VariantMode, "SPECIFIC_VARIANTS") && len(rule.VariantIDs) > 0 && !containsStr(rule.VariantIDs, it.VariantID) {
+			return apperror.BadRequest(fmt.Sprintf("Selected variant for %q is not valid for bundle %q.", it.Name, combo.Name))
+		}
+		foundQtyByProd[it.ItemID] += it.Quantity
+		it.ComboID = combo.ID
+		it.ComboName = combo.Name
+		it.IsComboItem = true
+		it.ItemType = "combo"
+		groupGross += round2(it.Price * float64(it.Quantity))
+	}
+
+	bundleCount := 0
+	for _, ci := range combo.Items {
+		slotQty := ci.Quantity
+		if slotQty <= 0 {
+			slotQty = 1
+		}
+		got := foundQtyByProd[ci.ProductID]
+		if ci.Required && got < slotQty {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q is incomplete — please remove it and add the bundle again.", combo.Name))
+		}
+		if got > 0 {
+			b := got / slotQty
+			if bundleCount == 0 || b < bundleCount {
+				bundleCount = b
+			}
+		}
+	}
+	if bundleCount <= 0 {
+		bundleCount = 1
+	}
+
+	targetNet := round2(combo.ComboPrice * float64(bundleCount))
+	if targetNet > groupGross {
+		targetNet = groupGross
+	}
+	totalGroupDiscount := round2(math.Max(0, groupGross-targetNet))
+	remainingDisc := totalGroupDiscount
+	for i, idx := range indices {
+		it := &items[idx]
+		lineGross := round2(it.Price * float64(it.Quantity))
+		if i == len(indices)-1 {
+			it.Discount = round2(math.Min(lineGross, math.Max(0, remainingDisc)))
+			break
+		}
+		var share float64
+		if groupGross > 0 {
+			share = round2(totalGroupDiscount * (lineGross / groupGross))
+		}
+		share = math.Min(lineGross, math.Min(remainingDisc, math.Max(0, share)))
+		it.Discount = share
+		remainingDisc = round2(remainingDisc - share)
+	}
+	return nil
+}
+
+// ==================== IPG Initiation, Verification & Settlement ====================
+
+func fillIPGCustomerDefaults(c *domain.Customer, firstName, lastName, email, phone, address, city *string) {
+	if c == nil {
+		return
+	}
+	parts := strings.Fields(strings.TrimSpace(c.Name))
+	if firstName != nil && strings.TrimSpace(*firstName) == "" && len(parts) > 0 {
+		*firstName = parts[0]
+	}
+	if lastName != nil && strings.TrimSpace(*lastName) == "" {
+		if len(parts) > 1 {
+			*lastName = strings.Join(parts[1:], " ")
+		} else if len(parts) == 1 {
+			*lastName = parts[0]
+		}
+	}
+	if email != nil && strings.TrimSpace(*email) == "" {
+		*email = c.Email
+	}
+	if phone != nil && strings.TrimSpace(*phone) == "" {
+		*phone = firstNonEmpty(c.Phone, c.ShippingPhone)
+	}
+	if address != nil && strings.TrimSpace(*address) == "" {
+		*address = firstNonEmpty(c.Address, c.ShippingAddress)
+	}
+	if city != nil && strings.TrimSpace(*city) == "" {
+		*city = firstNonEmpty(c.City, c.ShippingCity)
+	}
+}
+
+func orderBlockedForPayment(o *domain.Order) bool {
+	return strings.EqualFold(o.Status, domain.OrderStatusCancelled) ||
+		strings.EqualFold(o.Status, domain.OrderStatusReturned) ||
+		strings.EqualFold(o.Status, domain.OrderStatusRefusedRTO) ||
+		strings.EqualFold(o.PaymentStatus, domain.PaymentStatusVoided) ||
+		strings.EqualFold(o.PaymentStatus, domain.PaymentStatusRefunded)
+}
+
+// ResolvePayHereInitiation validates an order (or -FEE high-risk COD delivery prepayment)
+// and enforces the authoritative PayHere charge amount from the database.
+func (s *WebCheckoutService) ResolvePayHereInitiation(ctx context.Context, req PayHereInitiateRequest) (PayHereInitiateRequest, error) {
+	if err := s.requireRepos(); err != nil {
+		return req, err
+	}
+	req.OrderID = strings.TrimSpace(req.OrderID)
+	if req.OrderID == "" {
+		return req, apperror.BadRequest("Order ID is required")
+	}
+	if strings.HasSuffix(req.OrderID, "-FEE") {
+		parentID := strings.TrimSuffix(req.OrderID, "-FEE")
+		o, err := s.orderRepo.FindOrderByRef(ctx, parentID, false, "")
+		if errors.Is(err, sql.ErrNoRows) {
+			return req, apperror.NotFound("Order not found")
+		}
+		if err != nil {
+			return req, apperror.Internal("Failed to load order", err)
+		}
+		if !isCODOrder(*o) {
+			return req, apperror.BadRequest("Delivery fee prepayment is only valid for COD orders")
+		}
+		if o.DeliveryFeePrepaid {
+			return req, apperror.BadRequest("Delivery fee has already been paid")
+		}
+		if orderBlockedForPayment(o) {
+			return req, apperror.BadRequest("Order is no longer eligible for payment")
+		}
+		if o.ShippingFee <= 0 {
+			return req, apperror.BadRequest("Order has no delivery fee to prepay")
+		}
+		req.Amount = fmt.Sprintf("%.2f", o.ShippingFee)
+		if strings.TrimSpace(req.Items) == "" {
+			req.Items = fmt.Sprintf("Delivery Prepayment Fee for Order #%s", o.OrderID)
+		}
+		fillIPGCustomerDefaults(o.Customer, &req.FirstName, &req.LastName, &req.Email, &req.Phone, &req.Address, &req.City)
+		return req, nil
+	}
+
+	o, err := s.orderRepo.FindOrderByRef(ctx, req.OrderID, false, "")
+	if errors.Is(err, sql.ErrNoRows) {
+		return req, apperror.NotFound("Order not found")
+	}
+	if err != nil {
+		return req, apperror.Internal("Failed to load order", err)
+	}
+	if !isPayHereOrder(*o) {
+		return req, apperror.BadRequest("Order payment method is not PayHere")
+	}
+	if strings.EqualFold(o.PaymentStatus, domain.PaymentStatusPaid) {
+		return req, apperror.BadRequest("Order is already paid")
+	}
+	if orderBlockedForPayment(o) || o.Total <= 0 {
+		return req, apperror.BadRequest("Order is not eligible for payment")
+	}
+	req.Amount = fmt.Sprintf("%.2f", o.Total)
+	req.Items = fmt.Sprintf("%d Products", maxInt(1, len(o.Items)))
+	fillIPGCustomerDefaults(o.Customer, &req.FirstName, &req.LastName, &req.Email, &req.Phone, &req.Address, &req.City)
+	return req, nil
+}
+
+// ResolveKokoInitiation validates a Koko order and enforces the authoritative charge amount from DB.
+func (s *WebCheckoutService) ResolveKokoInitiation(ctx context.Context, req KokoInitiateRequest) (KokoInitiateRequest, error) {
+	if err := s.requireRepos(); err != nil {
+		return req, err
+	}
+	req.OrderID = strings.TrimSpace(req.OrderID)
+	if req.OrderID == "" {
+		return req, apperror.BadRequest("Order ID is required")
+	}
+	o, err := s.orderRepo.FindOrderByRef(ctx, req.OrderID, false, "")
+	if errors.Is(err, sql.ErrNoRows) {
+		return req, apperror.NotFound("Order not found")
+	}
+	if err != nil {
+		return req, apperror.Internal("Failed to load order", err)
+	}
+	if !isKokoOrder(*o) {
+		return req, apperror.BadRequest("Order payment method is not Koko")
+	}
+	if strings.EqualFold(o.PaymentStatus, domain.PaymentStatusPaid) {
+		return req, apperror.BadRequest("Order is already paid")
+	}
+	if orderBlockedForPayment(o) || o.Total <= 0 {
+		return req, apperror.BadRequest("Order is not eligible for payment")
+	}
+	req.Amount = fmt.Sprintf("%.2f", o.Total)
+	if strings.TrimSpace(req.Description) == "" {
+		req.Description = fmt.Sprintf("%d products", maxInt(1, len(o.Items)))
+	}
+	fillIPGCustomerDefaults(o.Customer, &req.FirstName, &req.LastName, &req.Email, nil, nil, nil)
+	return req, nil
+}
+
+// ConfirmPayHerePayment verifies PayHere webhook amount and currency match the persisted order before settlement.
+func (s *WebCheckoutService) ConfirmPayHerePayment(ctx context.Context, orderID, paymentID, paidAmountStr, currency string) error {
+	if err := s.requireRepos(); err != nil {
+		return err
+	}
+	if cur := strings.TrimSpace(currency); cur != "" && !strings.EqualFold(cur, "LKR") {
+		return apperror.BadRequest("Invalid payment currency")
+	}
+	paidAmt, err := strconv.ParseFloat(strings.TrimSpace(paidAmountStr), 64)
+	if err != nil || paidAmt <= 0 {
+		return apperror.BadRequest("Invalid PayHere payment amount")
+	}
+	lookupID := strings.TrimSuffix(strings.TrimSpace(orderID), "-FEE")
+	o, err := s.orderRepo.FindOrderByRef(ctx, lookupID, false, "")
+	if errors.Is(err, sql.ErrNoRows) {
+		return apperror.NotFound("Order not found")
+	}
+	if err != nil {
+		return apperror.Internal("Failed to verify order amount", err)
+	}
+	expectedAmt := o.Total
+	if strings.HasSuffix(orderID, "-FEE") {
+		expectedAmt = o.ShippingFee
+	}
+	if math.Abs(round2(paidAmt)-round2(expectedAmt)) > 0.01 {
+		if s.notifRepo != nil {
+			_ = s.notifRepo.CreateERPNotification(ctx, "PAYMENT_ALERT", "PayHere Amount Mismatch",
+				fmt.Sprintf("Rejected PayHere notification for #%s: expected LKR %.2f, got LKR %.2f (Ref: %s).", strings.ToUpper(o.OrderID), expectedAmt, paidAmt, paymentID),
+				map[string]any{"orderId": o.OrderID, "expectedAmount": expectedAmt, "paidAmount": paidAmt, "paymentId": paymentID})
+		}
+		return apperror.BadRequest("PayHere payment amount does not match order total")
+	}
+	return s.HandlePaymentSuccess(ctx, orderID, paymentID, "Paid")
+}
 
 func (s *WebCheckoutService) HandlePaymentSuccess(ctx context.Context, orderID, paymentID, status string) error {
 	if err := s.requireRepos(); err != nil {
 		return err
 	}
-	if strings.HasSuffix(orderID, "-FEE") && strings.EqualFold(status, "Paid") {
+	if strings.HasSuffix(orderID, "-FEE") {
 		parentID := strings.TrimSuffix(orderID, "-FEE")
+		if !strings.EqualFold(status, "Paid") {
+			o, err := s.orderRepo.FindOrderByRef(ctx, parentID, false, "")
+			if errors.Is(err, sql.ErrNoRows) {
+				return apperror.NotFound("Order not found")
+			}
+			if err != nil {
+				return apperror.Internal("Failed to load order", err)
+			}
+			if s.notifRepo != nil && !o.DeliveryFeePrepaid {
+				_ = s.notifRepo.CreateERPNotification(ctx, "PAYMENT_ALERT", "Prepaid Delivery Fee Failed",
+					fmt.Sprintf("Prepaid delivery fee payment attempt failed for COD order #%s (Ref: %s).", strings.ToUpper(o.OrderID), paymentID),
+					map[string]any{"orderId": o.OrderID, "paymentStatus": o.PaymentStatus, "paymentId": paymentID})
+			}
+			return nil
+		}
 		updated, newlyPrepaid, err := s.orderRepo.MarkDeliveryFeePrepaidTx(ctx, parentID, paymentID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperror.NotFound("Order not found")
+		}
 		if err != nil {
 			return apperror.Internal("Failed to mark delivery fee prepaid", err)
 		}
@@ -802,4 +1265,27 @@ func isCODOrder(o domain.Order) bool {
 	}
 	pm := strings.ToLower(strings.TrimSpace(o.PaymentMethod))
 	return pm == "cod" || strings.Contains(pm, "cash on delivery")
+}
+
+func isPayHereOrder(o domain.Order) bool {
+	if strings.EqualFold(o.PaymentMethodID, "PM-003") {
+		return true
+	}
+	pm := strings.ToLower(strings.TrimSpace(o.PaymentMethod))
+	return strings.Contains(pm, "payhere")
+}
+
+func isKokoOrder(o domain.Order) bool {
+	if strings.EqualFold(o.PaymentMethodID, "PM-006") {
+		return true
+	}
+	pm := strings.ToLower(strings.TrimSpace(o.PaymentMethod))
+	return strings.Contains(pm, "koko")
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

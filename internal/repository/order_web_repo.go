@@ -141,9 +141,12 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 		var stockID any
 		if o.StockID != "" {
 			var stID uint64
-			if tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? LIMIT 1`, o.StockID).Scan(&stID) == nil {
+			if tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND status = 1 AND is_deleted = 0 LIMIT 1`, o.StockID).Scan(&stID) == nil {
 				stockID = stID
 			}
+		}
+		if stockID == nil {
+			return fmt.Errorf("active online stock location not found")
 		}
 
 		// Deduct inventory & enrich buying price per item
@@ -323,10 +326,14 @@ func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, pa
 		if strings.EqualFold(paymentStatus, "Paid") && !alreadyPaid {
 			newlyPaid = true
 		}
-		// Never downgrade an already-Paid order back to Failed on out-of-order webhooks.
+		// Never downgrade an already-Paid order or clobber its confirmed payment_id on out-of-order/replay webhooks.
 		nextPayStatus := domain.NormalizePaymentStatus(paymentStatus)
-		if alreadyPaid && !strings.EqualFold(nextPayStatus, "Paid") {
-			nextPayStatus = curPayStatus
+		effectivePaymentID := paymentID
+		if alreadyPaid {
+			effectivePaymentID = ""
+			if !strings.EqualFold(nextPayStatus, "Paid") {
+				nextPayStatus = curPayStatus
+			}
 		}
 		newStatus := curStatus
 		if strings.EqualFold(nextPayStatus, "Paid") && strings.EqualFold(curStatus, "Pending") {
@@ -344,7 +351,7 @@ func (r *OrderRepository) UpdateOrderPaymentTx(ctx context.Context, orderRef, pa
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE orders SET payment_id = COALESCE(NULLIF(?,''), payment_id), payment_status = ?, paid_amount = ?, invoice_locked = GREATEST(invoice_locked, ?), status = ?, updated_at = ? WHERE id = ?`,
-			paymentID, nextPayStatus, newPaid, invoiceLocked, newStatus, now, internalID,
+			effectivePaymentID, nextPayStatus, newPaid, invoiceLocked, newStatus, now, internalID,
 		); err != nil {
 			return err
 		}
@@ -464,14 +471,17 @@ func (r *OrderRepository) MarkDeliveryFeePrepaidTx(ctx context.Context, orderRef
 	return order, newlyPrepaid, err
 }
 
-// LookupOnlineStockRef fetches `erp_settings.onlineStockId` or falls back to the first active stock ref.
+// LookupOnlineStockRef fetches an active, non-deleted `erp_settings.onlineStockId` or falls back to the first active stock ref.
 func (r *OrderRepository) LookupOnlineStockRef(ctx context.Context) string {
 	var raw []byte
 	if r.db.QueryRowContext(ctx, `SELECT payload FROM app_settings WHERE ref = 'erp_settings' LIMIT 1`).Scan(&raw) == nil && len(raw) > 0 {
 		var m map[string]any
 		if json.Unmarshal(raw, &m) == nil {
 			if s, ok := m["onlineStockId"].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
+				var activeRef string
+				if r.db.QueryRowContext(ctx, `SELECT ref FROM stocks WHERE ref = ? AND status = 1 AND is_deleted = 0 LIMIT 1`, strings.TrimSpace(s)).Scan(&activeRef) == nil && activeRef != "" {
+					return activeRef
+				}
 			}
 		}
 	}

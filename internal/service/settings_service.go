@@ -336,9 +336,6 @@ func (s *SettingsService) CalculateShippingCost(ctx context.Context, items []str
 		return 0, err
 	}
 
-	const flatRate1 = 380.0
-	const flatRate2 = 500.0
-
 	totalWeightKg := 0.0
 	totalItems := 0
 	for _, it := range items {
@@ -352,31 +349,44 @@ func (s *SettingsService) CalculateShippingCost(ctx context.Context, items []str
 		totalWeightKg += (weightGrams / 1000.0) * float64(it.Quantity)
 	}
 
-	rules, err := s.repo.ListShippingRules(ctx, true)
+	return s.CalculateShippingFromWeight(ctx, totalWeightKg, totalItems)
+}
+
+// CalculateShippingFromWeight computes authoritative delivery fee using active weight rules and fallback flat rates.
+func (s *SettingsService) CalculateShippingFromWeight(ctx context.Context, totalWeightKg float64, totalItems int) (float64, error) {
+	if err := s.requireRepo(); err != nil {
+		return 0, err
+	}
+	return CalculateShippingWithRepo(ctx, s.repo, totalWeightKg, totalItems)
+}
+
+// CalculateShippingWithRepo resolves active weight-based shipping fees using the shared repository rules.
+func CalculateShippingWithRepo(ctx context.Context, repo *repository.SettingsRepository, totalWeightKg float64, totalItems int) (float64, error) {
+	const flatRate1 = 380.0
+	const flatRate2 = 500.0
+	if totalItems <= 0 {
+		return 0, nil
+	}
+	rules, err := repo.ListShippingRules(ctx, true)
 	if err != nil {
 		return 0, apperror.Internal("Failed to load active shipping rules", err)
 	}
 	if len(rules) == 0 {
-		if totalItems == 0 {
-			return 0, nil
-		}
 		if totalItems == 1 {
 			return flatRate1, nil
 		}
 		return flatRate2, nil
 	}
-
 	for _, r := range rules {
 		if totalWeightKg >= r.MinWeight && totalWeightKg < r.MaxWeight {
 			return computeRuleRate(r, totalWeightKg), nil
 		}
 	}
-
 	sort.Slice(rules, func(i, j int) bool { return rules[i].MaxWeight > rules[j].MaxWeight })
 	if totalWeightKg >= rules[0].MaxWeight {
 		return computeRuleRate(rules[0], totalWeightKg), nil
 	}
-	if totalItems <= 1 {
+	if totalItems == 1 {
 		return flatRate1, nil
 	}
 	return flatRate2, nil

@@ -71,11 +71,12 @@ func (h *WebCheckoutHandler) CreateOrder(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	if _, err := h.svc.AddWebOrder(c.Request.Context(), o, h.optionalUserRef(c)); err != nil {
+	created, err := h.svc.AddWebOrder(c.Request.Context(), o, h.optionalUserRef(c))
+	if err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order Created Successfully"})
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "message": "Order Created Successfully", "data": created})
 }
 
 func (h *WebCheckoutHandler) ListUserOrders(c *gin.Context) {
@@ -247,7 +248,12 @@ func (h *WebCheckoutHandler) PayHereInitiate(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	payload, err := h.ipg.GeneratePayHerePayload(req)
+	resolved, err := h.svc.ResolvePayHereInitiation(c.Request.Context(), req)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	payload, err := h.ipg.GeneratePayHerePayload(resolved)
 	if err != nil {
 		response.HandleError(c, err)
 		return
@@ -275,7 +281,7 @@ func (h *WebCheckoutHandler) PayHereNotify(c *gin.Context) {
 	}
 
 	if statusCode == "2" {
-		if err := h.svc.HandlePaymentSuccess(c.Request.Context(), orderID, paymentID, "Paid"); err != nil {
+		if err := h.svc.ConfirmPayHerePayment(c.Request.Context(), orderID, paymentID, amount, currency); err != nil {
 			response.HandleError(c, err)
 			return
 		}
@@ -297,7 +303,12 @@ func (h *WebCheckoutHandler) KokoInitiate(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	payload, err := h.ipg.GenerateKokoPayload(req)
+	resolved, err := h.svc.ResolveKokoInitiation(c.Request.Context(), req)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	payload, err := h.ipg.GenerateKokoPayload(resolved)
 	if err != nil {
 		response.HandleError(c, err)
 		return

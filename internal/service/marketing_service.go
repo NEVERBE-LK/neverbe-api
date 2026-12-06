@@ -774,7 +774,7 @@ func promotionConditionsMet(p domain.Promotion, items []domain.CartCheckItem, ca
 			if req > 0 && totalQty < req {
 				return false
 			}
-		case "MIN_ORDER_AMOUNT":
+		case "MIN_ORDER_AMOUNT", "MIN_AMOUNT":
 			req := asFloat(c["value"])
 			if req > 0 && cartTotal < req {
 				return false
