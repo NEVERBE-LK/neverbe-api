@@ -573,7 +573,7 @@ const emailFooterHTML = `
     <a href="{{.ReturnsURL}}" style="color:#ffffff;text-decoration:none;margin:0 12px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;">Returns</a>
   </p>
   <div style="font-size:11px;color:#a1ceb4;line-height:1.8;font-weight:400;">
-    <strong style="color:#ffffff;font-size:13px;display:block;margin-bottom:6px;">NEVERBE, Inc.</strong>
+    <strong style="color:#ffffff;font-size:13px;display:block;margin-bottom:6px;">neverbe., Inc.</strong>
     330/4/10 New Kandy Road, Delgoda<br />
     Hotline: 070 520 8990 | 072 924 9999
   </div>
@@ -841,7 +841,7 @@ var (
           PASSWORD RESET CODE
         </p>
         <p style="font-size:15px;line-height:1.6;color:#374151;margin:0 auto 20px auto;">
-          We received a request to reset your NEVERBE ERP password. Use the verification code below to proceed:
+          We received a request to reset your neverbe. ERP password. Use the verification code below to proceed:
         </p>
         <div style="background-color:#f8faf5;border-radius:12px;padding:18px;text-align:center;margin:20px 0;border:1px solid #e0e8d8;">
           <span style="font-size:32px;font-weight:800;letter-spacing:6px;color:#0e331c;">{{.Code}}</span>
@@ -993,7 +993,7 @@ func (m *MessagingService) RenderOrderStatusEmail(o domain.Order, newStatus stri
 	case "COMPLETED":
 		headline = "Order Completed"
 		badgeTone = "success"
-		message = fmt.Sprintf("Thank you for shopping with NEVERBE! Your order #%s is now complete.", orderID)
+		message = fmt.Sprintf("Thank you for shopping with neverbe.! Your order #%s is now complete.", orderID)
 	case "CANCELLED", "VOIDED":
 		headline = "Order Cancelled"
 		badgeTone = "danger"
@@ -1163,7 +1163,7 @@ func (m *MessagingService) RenderPasswordResetOTPEmail(code string) (string, str
 	if err := passwordResetTpl.Execute(&buf, data); err != nil {
 		return "", "", err
 	}
-	return "NEVERBE: Password Recovery Verification Code", buf.String(), nil
+	return "neverbe. — Password Recovery Verification Code", buf.String(), nil
 }
 
 // SendPasswordResetOTPEmail dispatches a password reset OTP email to an ERP user.
@@ -1181,7 +1181,7 @@ func (m *MessagingService) SendPasswordResetOTPEmail(ctx context.Context, to, co
 
 // RenderNotificationEmail builds an HTML-escaped English branded email for manual ERP notifications.
 func (m *MessagingService) RenderNotificationEmail(subject, plainTextBody string) (string, string, error) {
-	subj := firstNonEmpty(subject, "Update from NEVERBE")
+	subj := firstNonEmpty(subject, "Update from neverbe.")
 	normalized := strings.ReplaceAll(strings.TrimSpace(plainTextBody), "\r\n", "\n")
 	rawLines := strings.Split(normalized, "\n")
 	paragraphs := make([]string, 0, len(rawLines))

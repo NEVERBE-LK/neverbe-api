@@ -1225,7 +1225,7 @@ func (s *WebCheckoutService) SendManualNotification(ctx context.Context, orderID
 			if trimmedOrder != "" {
 				subj = "Update regarding your order #" + strings.ToUpper(trimmedOrder)
 			} else {
-				subj = "Update from NEVERBE"
+				subj = "Update from neverbe."
 			}
 		}
 		dest := strings.ToLower(strings.TrimSpace(to))

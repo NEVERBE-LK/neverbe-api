@@ -110,7 +110,7 @@ func Load() Config {
 
 		MailtrapAPIKey:     mailtrapKey,
 		MailFrom:           getEnv("MAIL_FROM", "orders@neverbe.lk"),
-		MailFromName:       getEnv("MAIL_FROM_NAME", "Neverbe"),
+		MailFromName:       getEnv("MAIL_FROM_NAME", "neverbe."),
 		TextAPIKey:         strings.TrimSpace(os.Getenv("TEXT_API_KEY")),
 		PayHereMerchantID:  strings.TrimSpace(os.Getenv("PAYHERE_MERCHANT_ID")),
 		PayHereSecret:      strings.TrimSpace(os.Getenv("PAYHERE_MERCHANT_SECRET")),
