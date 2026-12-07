@@ -114,26 +114,16 @@ func (s *CatalogService) GetBrandByID(ctx context.Context, ref string) (*domain.
 	return b, nil
 }
 
-func (s *CatalogService) CreateBrand(ctx context.Context, input domain.Brand, logo *httputil.UploadedFile) (*domain.Brand, error) {
+func (s *CatalogService) CreateBrand(ctx context.Context, input domain.Brand) (*domain.Brand, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Brand name is required")
 	}
-	logoURL := input.LogoURL
-	if logo != nil {
-		key := fmt.Sprintf("brands/uploads/%d_%s/logo%s", time.Now().UnixMilli(), auth.NewRef("", 8, true), safeFileExt(logo.Filename))
-		u, err := s.uploadFile(ctx, logo, key)
-		if err != nil {
-			return nil, err
-		}
-		logoURL = u
-	}
 	created, err := s.repo.CreateBrand(ctx, domain.Brand{
 		Name:        strings.TrimSpace(input.Name),
 		Description: strings.TrimSpace(input.Description),
-		LogoURL:     logoURL,
 		Status:      input.Status,
 	})
 	if err != nil {
@@ -142,7 +132,7 @@ func (s *CatalogService) CreateBrand(ctx context.Context, input domain.Brand, lo
 	return created, nil
 }
 
-func (s *CatalogService) UpdateBrand(ctx context.Context, ref string, patch map[string]any, logo *httputil.UploadedFile) (*domain.Brand, error) {
+func (s *CatalogService) UpdateBrand(ctx context.Context, ref string, patch map[string]any) (*domain.Brand, error) {
 	existing, err := s.GetBrandByID(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -156,17 +146,6 @@ func (s *CatalogService) UpdateBrand(ctx context.Context, ref string, patch map[
 	}
 	if v, ok := patch["status"].(bool); ok {
 		updated.Status = v
-	}
-	if v, ok := patch["logoUrl"].(string); ok && v != "" {
-		updated.LogoURL = v
-	}
-	if logo != nil {
-		key := fmt.Sprintf("brands/%s/logo_%d%s", ref, time.Now().UnixMilli(), safeFileExt(logo.Filename))
-		u, err := s.uploadFile(ctx, logo, key)
-		if err != nil {
-			return nil, err
-		}
-		updated.LogoURL = u
 	}
 	saved, err := s.repo.UpdateBrand(ctx, ref, updated)
 	if err != nil {

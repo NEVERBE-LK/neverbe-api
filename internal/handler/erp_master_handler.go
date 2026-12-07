@@ -59,12 +59,7 @@ func (h *ERPMasterHandler) CreateBrand(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	logo, err := httputil.ReadUpload(c, "logo", 10<<20)
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	created, err := h.svc.CreateBrand(c.Request.Context(), input, logo)
+	created, err := h.svc.CreateBrand(c.Request.Context(), input)
 	if err != nil {
 		response.HandleError(c, err)
 		return
@@ -78,12 +73,7 @@ func (h *ERPMasterHandler) UpdateBrand(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	logo, err := httputil.ReadUpload(c, "logo", 10<<20)
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	updated, err := h.svc.UpdateBrand(c.Request.Context(), c.Param("brandId"), patch, logo)
+	updated, err := h.svc.UpdateBrand(c.Request.Context(), c.Param("brandId"), patch)
 	if err != nil {
 		response.HandleError(c, err)
 		return
