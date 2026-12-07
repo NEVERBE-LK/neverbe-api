@@ -563,7 +563,7 @@ func isHTTPURL(raw string) bool {
 
 const emailHeaderHTML = `
 <div style="background-color:#0e331c;padding:22px 24px;text-align:center;">
-  <span style="font-family:'Inter',ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif;font-size:26px;font-weight:900;letter-spacing:-0.04em;color:#ffffff;line-height:1;">neverbe<span style="color:#4ade80;">.</span></span>
+  <img src="https://neverbe.lk/mail-logo.png" alt="neverbe." width="150" height="29" style="display:inline-block;height:29px;width:auto;border:0;outline:none;text-decoration:none;" />
 </div>`
 
 const emailFooterHTML = `

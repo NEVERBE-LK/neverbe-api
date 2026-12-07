@@ -221,7 +221,8 @@ func TestCentralizedEnglishEmailRenderers(t *testing.T) {
 		"Delgoda",
 		"0771234567",
 		"background-color:#0e331c",
-		"neverbe<span",
+		"https://neverbe.lk/mail-logo.png",
+		"alt=\"neverbe.\"",
 		"https://neverbe.lk/ebill/261204663854",
 	} {
 		target := html
