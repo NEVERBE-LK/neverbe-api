@@ -99,6 +99,33 @@ func (s *MarketingService) GetCombo(ctx context.Context, id string) (*domain.Com
 	if err != nil {
 		return nil, apperror.Internal("Failed to load combo", err)
 	}
+	if s.catalogRepo != nil && len(c.Items) > 0 {
+		refs := make([]string, 0, len(c.Items))
+		seen := make(map[string]struct{}, len(c.Items))
+		for _, it := range c.Items {
+			if it.ProductID == "" {
+				continue
+			}
+			if _, ok := seen[it.ProductID]; !ok {
+				seen[it.ProductID] = struct{}{}
+				refs = append(refs, it.ProductID)
+			}
+		}
+		if len(refs) > 0 {
+			if products, pErr := s.catalogRepo.FindProductsByRefs(ctx, refs, true); pErr == nil {
+				byRef := make(map[string]domain.Product, len(products))
+				for _, p := range products {
+					byRef[p.ID] = p
+				}
+				for i := range c.Items {
+					if fullProd, ok := byRef[c.Items[i].ProductID]; ok {
+						prodCopy := fullProd
+						c.Items[i].Product = &prodCopy
+					}
+				}
+			}
+		}
+	}
 	return c, nil
 }
 
