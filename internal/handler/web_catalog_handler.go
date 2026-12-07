@@ -128,15 +128,6 @@ func (h *WebCatalogHandler) BrandDropdown(c *gin.Context) {
 	response.JSON(c, http.StatusOK, list)
 }
 
-func (h *WebCatalogHandler) FeaturedCategories(c *gin.Context) {
-	list, err := h.svc.GetFeaturedCategories(c.Request.Context())
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	response.JSON(c, http.StatusOK, list)
-}
-
 func (h *WebCatalogHandler) CategoryDropdown(c *gin.Context) {
 	list, err := h.svc.GetCategoryDropdown(c.Request.Context())
 	if err != nil {

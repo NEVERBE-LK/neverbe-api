@@ -581,7 +581,6 @@ func registerWebRoutes(
 	{
 		webGroup.GET("/brands", catalog.ListBrands)
 		webGroup.GET("/brands/dropdown", catalog.BrandDropdown)
-		webGroup.GET("/categories/featured", catalog.FeaturedCategories)
 		webGroup.GET("/categories/dropdown", catalog.CategoryDropdown)
 		webGroup.GET("/sizes/dropdown", catalog.SizeDropdown)
 

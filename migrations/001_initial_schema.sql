@@ -110,7 +110,6 @@ CREATE TABLE IF NOT EXISTS `brands` (
   `ref` VARCHAR(64) NOT NULL,
   `name` VARCHAR(100) NOT NULL,
   `description` TEXT NULL,
-  `logo_url` VARCHAR(512) NULL,
   `status` TINYINT(1) NOT NULL DEFAULT 1,
   `is_deleted` TINYINT(1) NOT NULL DEFAULT 0,
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -125,15 +124,13 @@ CREATE TABLE IF NOT EXISTS `categories` (
   `ref` VARCHAR(64) NOT NULL,
   `name` VARCHAR(100) NOT NULL,
   `description` TEXT NULL,
-  `image_url` VARCHAR(512) NULL,
-  `is_featured` TINYINT(1) NOT NULL DEFAULT 0,
   `status` TINYINT(1) NOT NULL DEFAULT 1,
   `is_deleted` TINYINT(1) NOT NULL DEFAULT 0,
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_categories_ref` (`ref`),
-  KEY `idx_categories_status_deleted_featured` (`status`, `is_deleted`, `is_featured`)
+  KEY `idx_categories_status_deleted` (`status`, `is_deleted`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `sizes` (

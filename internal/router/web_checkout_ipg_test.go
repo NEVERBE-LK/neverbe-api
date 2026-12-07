@@ -63,7 +63,6 @@ func TestWebCatalogAndNavigation(t *testing.T) {
 		"/api/v1/web/products/search?q=shoe",
 		"/api/v1/web/brands",
 		"/api/v1/web/brands/dropdown",
-		"/api/v1/web/categories/featured",
 		"/api/v1/web/categories/dropdown",
 		"/api/v1/web/sizes/dropdown",
 		"/api/v1/web/storefront-media",

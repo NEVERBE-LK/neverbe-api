@@ -177,17 +177,6 @@ func (s *CatalogService) ListCategories(ctx context.Context, page, size int, sea
 	return domain.ListResult[domain.Category]{DataList: list, RowCount: total, Total: total}, nil
 }
 
-func (s *CatalogService) GetFeaturedCategories(ctx context.Context) ([]domain.Category, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	list, err := s.repo.ListFeaturedCategories(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load featured categories", err)
-	}
-	return list, nil
-}
-
 func (s *CatalogService) GetCategoryDropdown(ctx context.Context) ([]domain.DropdownOption, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
@@ -213,21 +202,12 @@ func (s *CatalogService) GetCategoryByID(ctx context.Context, ref string) (*doma
 	return c, nil
 }
 
-func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Category, hasStatus bool, file *httputil.UploadedFile) (*domain.Category, error) {
+func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Category, hasStatus bool) (*domain.Category, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(input.Name) == "" {
 		return nil, apperror.BadRequest("Name is required")
-	}
-	imgURL := input.ImageURL
-	if file != nil {
-		key := fmt.Sprintf("categories/%d_%s", time.Now().UnixMilli(), sanitizeFilename(file.Filename))
-		u, err := s.uploadFile(ctx, file, key)
-		if err != nil {
-			return nil, err
-		}
-		imgURL = u
 	}
 	status := input.Status
 	if !hasStatus {
@@ -236,8 +216,6 @@ func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Catego
 	created, err := s.repo.CreateCategory(ctx, domain.Category{
 		Name:        strings.TrimSpace(input.Name),
 		Description: strings.TrimSpace(input.Description),
-		ImageURL:    imgURL,
-		IsFeatured:  input.IsFeatured,
 		Status:      status,
 	})
 	if err != nil {
@@ -246,7 +224,7 @@ func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Catego
 	return created, nil
 }
 
-func (s *CatalogService) UpdateCategory(ctx context.Context, ref string, patch map[string]any, file *httputil.UploadedFile) (*domain.Category, error) {
+func (s *CatalogService) UpdateCategory(ctx context.Context, ref string, patch map[string]any) (*domain.Category, error) {
 	existing, err := s.GetCategoryByID(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -258,21 +236,10 @@ func (s *CatalogService) UpdateCategory(ctx context.Context, ref string, patch m
 	if v, ok := patch["description"].(string); ok {
 		updated.Description = strings.TrimSpace(v)
 	}
-	if v, ok := patch["isFeatured"].(bool); ok {
-		updated.IsFeatured = v
-	}
 	if v, ok := patch["status"].(bool); ok {
 		updated.Status = v
 	} else if v, ok := patch["active"].(bool); ok {
 		updated.Status = v
-	}
-	if file != nil {
-		key := fmt.Sprintf("categories/%d_%s", time.Now().UnixMilli(), sanitizeFilename(file.Filename))
-		u, err := s.uploadFile(ctx, file, key)
-		if err != nil {
-			return nil, err
-		}
-		updated.ImageURL = u
 	}
 	saved, err := s.repo.UpdateCategory(ctx, ref, updated)
 	if err != nil {

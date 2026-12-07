@@ -89,6 +89,37 @@ func TestERPMasterCatalogCRUD(t *testing.T) {
 	if delB := env.doReq(http.MethodDelete, "/api/v1/erp/master/brands/"+brID, env.AdminToken, nil, ""); delB.Code != http.StatusOK {
 		t.Fatalf("DeleteBrand failed: %d (%s)", delB.Code, delB.Body.String())
 	}
+
+	// Category Create -> Get -> Update -> Delete round-trip
+	cCreate := env.authedJSON(http.MethodPost, "/api/v1/erp/master/categories", map[string]any{
+		"name":        "TestCat-" + auth.NewRef("", 4, true),
+		"description": "Router integration test category",
+		"status":      true,
+	})
+	if cCreate.Code != http.StatusCreated {
+		t.Fatalf("CreateCategory failed: %d (%s)", cCreate.Code, cCreate.Body.String())
+	}
+	var catObj map[string]any
+	_ = json.Unmarshal(cCreate.Body.Bytes(), &catObj)
+	catID, _ := catObj["id"].(string)
+	if len(catID) != auth.StandardRefLength || !strings.HasPrefix(catID, auth.RefPrefixCategory) {
+		t.Fatalf("expected 8-char %s* ref for category, got %q", auth.RefPrefixCategory, catID)
+	}
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM categories WHERE ref = ?`, catID)
+	})
+	if getC := env.authedGet("/api/v1/erp/master/categories/" + catID); getC.Code != http.StatusOK {
+		t.Fatalf("GetCategory failed: %d (%s)", getC.Code, getC.Body.String())
+	}
+	if putC := env.authedJSON(http.MethodPut, "/api/v1/erp/master/categories/"+catID, map[string]any{
+		"description": "Updated category description",
+		"status":      true,
+	}); putC.Code != http.StatusOK {
+		t.Fatalf("UpdateCategory failed: %d (%s)", putC.Code, putC.Body.String())
+	}
+	if delC := env.doReq(http.MethodDelete, "/api/v1/erp/master/categories/"+catID, env.AdminToken, nil, ""); delC.Code != http.StatusOK {
+		t.Fatalf("DeleteCategory failed: %d (%s)", delC.Code, delC.Body.String())
+	}
 }
 
 func TestERPInventoryAndProcurementFlows(t *testing.T) {

@@ -125,11 +125,6 @@ func (h *ERPMasterHandler) CreateCategory(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	file, err := httputil.ReadUpload(c, "file", 10<<20)
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
 
 	var input domain.Category
 	if v, ok := patch["name"].(string); ok {
@@ -137,12 +132,6 @@ func (h *ERPMasterHandler) CreateCategory(c *gin.Context) {
 	}
 	if v, ok := patch["description"].(string); ok {
 		input.Description = v
-	}
-	if v, ok := patch["imageUrl"].(string); ok {
-		input.ImageURL = v
-	}
-	if v, ok := patch["isFeatured"].(bool); ok {
-		input.IsFeatured = v
 	}
 	hasStatus := false
 	if v, ok := patch["status"].(bool); ok {
@@ -153,7 +142,7 @@ func (h *ERPMasterHandler) CreateCategory(c *gin.Context) {
 		hasStatus = true
 	}
 
-	created, err := h.svc.CreateCategory(c.Request.Context(), input, hasStatus, file)
+	created, err := h.svc.CreateCategory(c.Request.Context(), input, hasStatus)
 	if err != nil {
 		response.HandleError(c, err)
 		return
@@ -167,12 +156,7 @@ func (h *ERPMasterHandler) UpdateCategory(c *gin.Context) {
 		response.HandleError(c, err)
 		return
 	}
-	file, err := httputil.ReadUpload(c, "file", 10<<20)
-	if err != nil {
-		response.HandleError(c, err)
-		return
-	}
-	updated, err := h.svc.UpdateCategory(c.Request.Context(), c.Param("categoryId"), patch, file)
+	updated, err := h.svc.UpdateCategory(c.Request.Context(), c.Param("categoryId"), patch)
 	if err != nil {
 		response.HandleError(c, err)
 		return

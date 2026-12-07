@@ -36,7 +36,7 @@ func (r *CatalogRepository) ListBrands(ctx context.Context, page, size int, sear
 	queryArgs := append(args, size, offset)
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(logo_url, ''), status, is_deleted, created_at, updated_at
+		`SELECT ref, name, COALESCE(description, ''), status, is_deleted, created_at, updated_at
 		 FROM brands`+where+` ORDER BY created_at DESC LIMIT ? OFFSET ?`,
 		queryArgs...,
 	)
@@ -49,7 +49,7 @@ func (r *CatalogRepository) ListBrands(ctx context.Context, page, size int, sear
 	for rows.Next() {
 		var b domain.Brand
 		var createdAt, updatedAt sql.NullTime
-		if err := rows.Scan(&b.ID, &b.Name, &b.Description, &b.LogoURL, &b.Status, &b.IsDeleted, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &b.Description, &b.Status, &b.IsDeleted, &createdAt, &updatedAt); err != nil {
 			return nil, 0, err
 		}
 		b.CreatedAt = formatTime(createdAt)
@@ -62,7 +62,7 @@ func (r *CatalogRepository) ListBrands(ctx context.Context, page, size int, sear
 func (r *CatalogRepository) ListActiveBrands(ctx context.Context) ([]domain.Brand, error) {
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(logo_url, ''), status, is_deleted, created_at, updated_at
+		`SELECT ref, name, COALESCE(description, ''), status, is_deleted, created_at, updated_at
 		 FROM brands WHERE status = 1 AND is_deleted = 0 ORDER BY name ASC`,
 	)
 	if err != nil {
@@ -74,7 +74,7 @@ func (r *CatalogRepository) ListActiveBrands(ctx context.Context) ([]domain.Bran
 	for rows.Next() {
 		var b domain.Brand
 		var createdAt, updatedAt sql.NullTime
-		if err := rows.Scan(&b.ID, &b.Name, &b.Description, &b.LogoURL, &b.Status, &b.IsDeleted, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &b.Description, &b.Status, &b.IsDeleted, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
 		b.CreatedAt = formatTime(createdAt)
@@ -87,7 +87,7 @@ func (r *CatalogRepository) ListActiveBrands(ctx context.Context) ([]domain.Bran
 func (r *CatalogRepository) FindBrandDropdown(ctx context.Context) ([]domain.BrandDropdownOption, error) {
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT ref, name, COALESCE(logo_url, '')
+		`SELECT ref, name
 		 FROM brands WHERE status = 1 AND is_deleted = 0 ORDER BY name ASC`,
 	)
 	if err != nil {
@@ -98,7 +98,7 @@ func (r *CatalogRepository) FindBrandDropdown(ctx context.Context) ([]domain.Bra
 	out := make([]domain.BrandDropdownOption, 0)
 	for rows.Next() {
 		var item domain.BrandDropdownOption
-		if err := rows.Scan(&item.ID, &item.Name, &item.LogoURL); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name); err != nil {
 			return nil, err
 		}
 		item.Label = item.Name
@@ -112,10 +112,10 @@ func (r *CatalogRepository) FindBrandByRef(ctx context.Context, ref string) (*do
 	var createdAt, updatedAt sql.NullTime
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(logo_url, ''), status, is_deleted, created_at, updated_at
+		`SELECT ref, name, COALESCE(description, ''), status, is_deleted, created_at, updated_at
 		 FROM brands WHERE ref = ? AND is_deleted = 0 LIMIT 1`,
 		ref,
-	).Scan(&b.ID, &b.Name, &b.Description, &b.LogoURL, &b.Status, &b.IsDeleted, &createdAt, &updatedAt)
+	).Scan(&b.ID, &b.Name, &b.Description, &b.Status, &b.IsDeleted, &createdAt, &updatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -130,9 +130,9 @@ func (r *CatalogRepository) CreateBrand(ctx context.Context, b domain.Brand) (*d
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO brands (ref, name, description, logo_url, status, is_deleted, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-			auth.NewTempRef(), b.Name, emptyToNull(b.Description), emptyToNull(b.LogoURL), boolToTinyInt(b.Status), now, now,
+			`INSERT INTO brands (ref, name, description, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), b.Name, emptyToNull(b.Description), boolToTinyInt(b.Status), now, now,
 		)
 		if err != nil {
 			return err
@@ -153,9 +153,9 @@ func (r *CatalogRepository) CreateBrand(ctx context.Context, b domain.Brand) (*d
 func (r *CatalogRepository) UpdateBrand(ctx context.Context, ref string, b domain.Brand) (*domain.Brand, error) {
 	_, err := r.db.ExecContext(
 		ctx,
-		`UPDATE brands SET name = ?, description = ?, logo_url = ?, status = ?, updated_at = UTC_TIMESTAMP(3)
+		`UPDATE brands SET name = ?, description = ?, status = ?, updated_at = UTC_TIMESTAMP(3)
 		 WHERE ref = ? AND is_deleted = 0`,
-		b.Name, emptyToNull(b.Description), emptyToNull(b.LogoURL), boolToTinyInt(b.Status), ref,
+		b.Name, emptyToNull(b.Description), boolToTinyInt(b.Status), ref,
 	)
 	if err != nil {
 		return nil, err
@@ -182,7 +182,7 @@ func (r *CatalogRepository) ListCategories(ctx context.Context, page, size int, 
 	queryArgs := append(args, size, offset)
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(image_url, ''), is_featured, status, is_deleted, created_at, updated_at
+		`SELECT ref, name, COALESCE(description, ''), status, is_deleted, created_at, updated_at
 		 FROM categories`+where+` ORDER BY created_at DESC LIMIT ? OFFSET ?`,
 		queryArgs...,
 	)
@@ -195,7 +195,7 @@ func (r *CatalogRepository) ListCategories(ctx context.Context, page, size int, 
 	for rows.Next() {
 		var c domain.Category
 		var createdAt, updatedAt sql.NullTime
-		if err := rows.Scan(&c.ID, &c.Name, &c.Description, &c.ImageURL, &c.IsFeatured, &c.Status, &c.IsDeleted, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Description, &c.Status, &c.IsDeleted, &createdAt, &updatedAt); err != nil {
 			return nil, 0, err
 		}
 		c.Active = c.Status
@@ -204,61 +204,6 @@ func (r *CatalogRepository) ListCategories(ctx context.Context, page, size int, 
 		list = append(list, c)
 	}
 	return list, total, rows.Err()
-}
-
-func (r *CatalogRepository) ListFeaturedCategories(ctx context.Context) ([]domain.Category, error) {
-	rows, err := r.db.QueryContext(
-		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(image_url, ''), is_featured, status, is_deleted, created_at, updated_at
-		 FROM categories WHERE status = 1 AND is_deleted = 0 AND is_featured = 1 ORDER BY name ASC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	list := make([]domain.Category, 0)
-	for rows.Next() {
-		var c domain.Category
-		var createdAt, updatedAt sql.NullTime
-		if err := rows.Scan(&c.ID, &c.Name, &c.Description, &c.ImageURL, &c.IsFeatured, &c.Status, &c.IsDeleted, &createdAt, &updatedAt); err != nil {
-			return nil, err
-		}
-		c.Active = c.Status
-		c.CreatedAt = formatTime(createdAt)
-		c.UpdatedAt = formatTime(updatedAt)
-		list = append(list, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(list) > 0 {
-		return list, nil
-	}
-
-	// Fallback: 8 random active categories
-	fallbackRows, err := r.db.QueryContext(
-		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(image_url, ''), is_featured, status, is_deleted, created_at, updated_at
-		 FROM categories WHERE status = 1 AND is_deleted = 0 ORDER BY RAND() LIMIT 8`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer fallbackRows.Close()
-
-	for fallbackRows.Next() {
-		var c domain.Category
-		var createdAt, updatedAt sql.NullTime
-		if err := fallbackRows.Scan(&c.ID, &c.Name, &c.Description, &c.ImageURL, &c.IsFeatured, &c.Status, &c.IsDeleted, &createdAt, &updatedAt); err != nil {
-			return nil, err
-		}
-		c.Active = c.Status
-		c.CreatedAt = formatTime(createdAt)
-		c.UpdatedAt = formatTime(updatedAt)
-		list = append(list, c)
-	}
-	return list, fallbackRows.Err()
 }
 
 func (r *CatalogRepository) FindCategoryDropdown(ctx context.Context) ([]domain.DropdownOption, error) {
@@ -284,10 +229,10 @@ func (r *CatalogRepository) FindCategoryByRef(ctx context.Context, ref string) (
 	var createdAt, updatedAt sql.NullTime
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT ref, name, COALESCE(description, ''), COALESCE(image_url, ''), is_featured, status, is_deleted, created_at, updated_at
+		`SELECT ref, name, COALESCE(description, ''), status, is_deleted, created_at, updated_at
 		 FROM categories WHERE ref = ? AND is_deleted = 0 LIMIT 1`,
 		ref,
-	).Scan(&c.ID, &c.Name, &c.Description, &c.ImageURL, &c.IsFeatured, &c.Status, &c.IsDeleted, &createdAt, &updatedAt)
+	).Scan(&c.ID, &c.Name, &c.Description, &c.Status, &c.IsDeleted, &createdAt, &updatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -303,9 +248,9 @@ func (r *CatalogRepository) CreateCategory(ctx context.Context, c domain.Categor
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO categories (ref, name, description, image_url, is_featured, status, is_deleted, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-			auth.NewTempRef(), c.Name, emptyToNull(c.Description), emptyToNull(c.ImageURL), boolToTinyInt(c.IsFeatured), boolToTinyInt(c.Status), now, now,
+			`INSERT INTO categories (ref, name, description, status, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 0, ?, ?)`,
+			auth.NewTempRef(), c.Name, emptyToNull(c.Description), boolToTinyInt(c.Status), now, now,
 		)
 		if err != nil {
 			return err
@@ -326,9 +271,9 @@ func (r *CatalogRepository) CreateCategory(ctx context.Context, c domain.Categor
 func (r *CatalogRepository) UpdateCategory(ctx context.Context, ref string, c domain.Category) (*domain.Category, error) {
 	_, err := r.db.ExecContext(
 		ctx,
-		`UPDATE categories SET name = ?, description = ?, image_url = ?, is_featured = ?, status = ?, updated_at = UTC_TIMESTAMP(3)
+		`UPDATE categories SET name = ?, description = ?, status = ?, updated_at = UTC_TIMESTAMP(3)
 		 WHERE ref = ? AND is_deleted = 0`,
-		c.Name, emptyToNull(c.Description), emptyToNull(c.ImageURL), boolToTinyInt(c.IsFeatured), boolToTinyInt(c.Status), ref,
+		c.Name, emptyToNull(c.Description), boolToTinyInt(c.Status), ref,
 	)
 	if err != nil {
 		return nil, err

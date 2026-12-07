@@ -5,7 +5,6 @@ type Brand struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	LogoURL     string `json:"logoUrl,omitempty"`
 	Status      bool   `json:"status"`
 	IsDeleted   bool   `json:"isDeleted"`
 	CreatedAt   string `json:"createdAt"`
@@ -14,10 +13,9 @@ type Brand struct {
 
 // BrandDropdownOption matches ERP & Web brand dropdown item payloads.
 type BrandDropdownOption struct {
-	ID      string `json:"id"`
-	Label   string `json:"label"`
-	Name    string `json:"name"`
-	LogoURL string `json:"logoUrl"`
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Name  string `json:"name"`
 }
 
 // Category represents a product category (`categories` table).
@@ -25,8 +23,6 @@ type Category struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	ImageURL    string `json:"imageUrl,omitempty"`
-	IsFeatured  bool   `json:"isFeatured"`
 	Status      bool   `json:"status"`
 	Active      bool   `json:"active"`
 	IsDeleted   bool   `json:"isDeleted"`
