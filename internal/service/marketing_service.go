@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"server/internal/apperror"
 	"server/internal/auth"
@@ -19,6 +21,9 @@ import (
 	"server/internal/repository"
 	"server/internal/storage"
 )
+
+// MaxPromotionDescriptionLength caps promotion descriptions so cards and banners stay scannable.
+const MaxPromotionDescriptionLength = 200
 
 // MarketingService handles Combos, Coupons, and Promotions across ERP & Web storefronts.
 type MarketingService struct {
@@ -270,7 +275,10 @@ func (s *MarketingService) UpdateCoupon(ctx context.Context, id string, patch ma
 		merged.Name = parsed.Name
 	}
 	if _, ok := patch["description"]; ok {
-		merged.Description = parsed.Description
+		merged.Description = strings.TrimSpace(parsed.Description)
+		if err := validatePromotionDescription(merged.Description); err != nil {
+			return nil, err
+		}
 	}
 	if _, ok := patch["discountType"]; ok {
 		merged.DiscountType = parsed.DiscountType
@@ -319,9 +327,19 @@ func (s *MarketingService) UpdateCoupon(ctx context.Context, id string, patch ma
 	}
 	if _, ok := patch["status"]; ok {
 		merged.Status = parsed.Status
+		if _, hasActive := patch["isActive"]; !hasActive {
+			merged.IsActive = strings.EqualFold(parsed.Status, "ACTIVE")
+		}
 	}
 	if _, ok := patch["isActive"]; ok {
 		merged.IsActive = parsed.IsActive
+		if _, hasStatus := patch["status"]; !hasStatus {
+			if merged.IsActive {
+				merged.Status = "ACTIVE"
+			} else {
+				merged.Status = "INACTIVE"
+			}
+		}
 	}
 	updated, err := s.repo.UpdateCoupon(ctx, id, merged)
 	if err != nil {
@@ -356,6 +374,16 @@ func (s *MarketingService) ValidateCoupon(ctx context.Context, code, userID stri
 		return domain.CouponValidationResult{}, apperror.Internal("Failed to validate coupon", err)
 	}
 
+	for _, it := range items {
+		if it.IsComboItem || strings.TrimSpace(it.ComboID) != "" {
+			return domain.CouponValidationResult{
+				Valid:      false,
+				Restricted: true,
+				Message:    "Coupons cannot be combined with combo deals",
+			}, nil
+		}
+	}
+
 	if !coupon.IsActive || strings.EqualFold(coupon.Status, "INACTIVE") {
 		return domain.CouponValidationResult{Valid: false, Message: "Coupon is not active"}, nil
 	}
@@ -368,7 +396,7 @@ func (s *MarketingService) ValidateCoupon(ctx context.Context, code, userID stri
 		return domain.CouponValidationResult{Valid: false, Message: "Coupon has expired"}, nil
 	}
 
-	if coupon.UsageLimit != nil && coupon.UsageCount >= *coupon.UsageLimit {
+	if coupon.UsageLimit != nil && *coupon.UsageLimit > 0 && coupon.UsageCount >= *coupon.UsageLimit {
 		return domain.CouponValidationResult{Valid: false, Message: "Coupon usage limit reached"}, nil
 	}
 
@@ -381,7 +409,7 @@ func (s *MarketingService) ValidateCoupon(ctx context.Context, code, userID stri
 			}
 		}
 		if !allowed {
-			return domain.CouponValidationResult{Valid: false, Message: "This coupon is not valid for your account"}, nil
+			return domain.CouponValidationResult{Valid: false, Restricted: true, Message: "This coupon is not valid for your account"}, nil
 		}
 	}
 
@@ -405,6 +433,15 @@ func (s *MarketingService) ValidateCoupon(ctx context.Context, code, userID stri
 		}
 	}
 
+	// Enrich category/brand metadata from catalog when missing on client-supplied cart items
+	items = s.enrichCartCheckItems(ctx, items)
+
+	if len(items) > 0 {
+		cartTotal = sumCartCheckItemsNet(items)
+	} else {
+		cartTotal = round2(math.Max(0, cartTotal))
+	}
+
 	if coupon.MinOrderAmount != nil && cartTotal < *coupon.MinOrderAmount {
 		return domain.CouponValidationResult{
 			Valid:   false,
@@ -423,91 +460,52 @@ func (s *MarketingService) ValidateCoupon(ctx context.Context, code, userID stri
 		}, nil
 	}
 
-	cartProdID := func(it domain.CartCheckItem) string {
-		if it.ProductID != "" {
-			return it.ProductID
-		}
-		return it.ItemID
-	}
-
 	if len(coupon.ApplicableProductVariants) > 0 && !checkVariantTargets(items, coupon.ApplicableProductVariants) {
-		return domain.CouponValidationResult{Valid: false, Message: "This coupon is not valid for the product variants in your cart"}, nil
+		return domain.CouponValidationResult{Valid: false, Restricted: true, Message: "This coupon is not valid for the product variants in your cart"}, nil
 	}
 	if len(coupon.ApplicableProducts) > 0 && len(coupon.ApplicableProductVariants) == 0 {
-		matched := false
-		for _, it := range items {
-			if containsStr(coupon.ApplicableProducts, cartProdID(it)) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return domain.CouponValidationResult{Valid: false, Message: "This coupon is not valid for items in your cart"}, nil
+		if len(filterByProdIDs(items, coupon.ApplicableProducts)) == 0 {
+			return domain.CouponValidationResult{Valid: false, Restricted: true, Message: "This coupon is not valid for items in your cart"}, nil
 		}
 	}
-
 	if len(coupon.ApplicableCategories) > 0 {
-		var pRefs []string
-		for _, it := range items {
-			if id := cartProdID(it); id != "" {
-				pRefs = append(pRefs, id)
-			}
-		}
-		matchedCat := false
-		if len(pRefs) > 0 && s.catalogRepo != nil {
-			prods, err := s.catalogRepo.FindProductsByRefs(ctx, pRefs, false)
-			if err == nil {
-				for _, p := range prods {
-					if containsStr(coupon.ApplicableCategories, p.Category) {
-						matchedCat = true
-						break
-					}
-				}
-			}
-		}
-		if !matchedCat {
-			return domain.CouponValidationResult{Valid: false, Message: "This coupon is not valid for the categories in your cart"}, nil
+		if len(filterByCategories(items, coupon.ApplicableCategories)) == 0 {
+			return domain.CouponValidationResult{Valid: false, Restricted: true, Message: "This coupon is not valid for the categories in your cart"}, nil
 		}
 	}
 
+	eligibleItems := make([]domain.CartCheckItem, len(items))
+	copy(eligibleItems, items)
+	if len(coupon.ApplicableProductVariants) > 0 {
+		eligibleItems = filterVariantTargets(eligibleItems, coupon.ApplicableProductVariants)
+	} else if len(coupon.ApplicableProducts) > 0 {
+		eligibleItems = filterByProdIDs(eligibleItems, coupon.ApplicableProducts)
+	}
+	if len(coupon.ApplicableCategories) > 0 {
+		eligibleItems = filterByCategories(eligibleItems, coupon.ApplicableCategories)
+	}
 	if len(coupon.ExcludedProducts) > 0 && len(items) > 0 {
-		allExcl := true
-		for _, it := range items {
-			if !containsStr(coupon.ExcludedProducts, cartProdID(it)) {
-				allExcl = false
-				break
-			}
+		eligibleItems = excludeByProdIDs(eligibleItems, coupon.ExcludedProducts)
+		if len(eligibleItems) == 0 {
+			return domain.CouponValidationResult{Valid: false, Restricted: true, Message: "This coupon cannot be applied to the items in your cart"}, nil
 		}
-		if allExcl {
-			return domain.CouponValidationResult{Valid: false, Message: "This coupon cannot be applied to the items in your cart"}, nil
-		}
+	}
+
+	eligibleTotal := cartTotal
+	if len(items) > 0 {
+		eligibleTotal = sumCartCheckItemsNet(eligibleItems)
 	}
 
 	discount := 0.0
 	switch strings.ToUpper(coupon.DiscountType) {
 	case "FIXED":
-		discount = coupon.DiscountValue
+		discount = round2(math.Min(coupon.DiscountValue, eligibleTotal))
 	case "PERCENTAGE":
-		eligibleTotal := cartTotal
-		eligibleItems := items
-		if len(coupon.ApplicableProductVariants) > 0 {
-			eligibleItems = filterVariantTargets(items, coupon.ApplicableProductVariants)
-			eligibleTotal = sumCartCheckItems(eligibleItems)
-		} else if len(coupon.ApplicableProducts) > 0 {
-			eligibleItems = filterByProdIDs(items, coupon.ApplicableProducts)
-			eligibleTotal = sumCartCheckItems(eligibleItems)
-		}
-		if len(coupon.ExcludedProducts) > 0 {
-			for _, it := range eligibleItems {
-				if containsStr(coupon.ExcludedProducts, cartProdID(it)) {
-					eligibleTotal -= it.Price * float64(it.Quantity)
-				}
-			}
-		}
 		discount = (eligibleTotal * coupon.DiscountValue) / 100.0
-		if coupon.MaxDiscount != nil && discount > *coupon.MaxDiscount {
+		if coupon.MaxDiscount != nil && *coupon.MaxDiscount > 0 && discount > *coupon.MaxDiscount {
 			discount = *coupon.MaxDiscount
 		}
+		discount = round2(math.Min(discount, eligibleTotal))
 	case "FREE_SHIPPING":
 		discount = 0
 	}
@@ -592,12 +590,23 @@ func (s *MarketingService) GetPromotion(ctx context.Context, id string) (*domain
 	return p, nil
 }
 
+func validatePromotionDescription(desc string) error {
+	if utf8.RuneCountInString(strings.TrimSpace(desc)) > MaxPromotionDescriptionLength {
+		return apperror.BadRequest(fmt.Sprintf("Promotion description must be %d characters or fewer", MaxPromotionDescriptionLength))
+	}
+	return nil
+}
+
 func (s *MarketingService) CreatePromotion(ctx context.Context, input domain.Promotion, file *httputil.UploadedFile) (*domain.Promotion, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(input.Name) == "" || strings.TrimSpace(input.Type) == "" {
 		return nil, apperror.BadRequest("Name and Type are required")
+	}
+	input.Description = strings.TrimSpace(input.Description)
+	if err := validatePromotionDescription(input.Description); err != nil {
+		return nil, err
 	}
 	if file != nil && len(file.Data) > 0 {
 		key := fmt.Sprintf("promotions/uploads/%d_%s_banner%s", time.Now().UTC().UnixMilli(), auth.NewRef("", 6, true), safeFileExt(file.Filename))
@@ -624,7 +633,10 @@ func (s *MarketingService) UpdatePromotion(ctx context.Context, id string, patch
 		merged.Name = parsed.Name
 	}
 	if _, ok := patch["description"]; ok {
-		merged.Description = parsed.Description
+		merged.Description = strings.TrimSpace(parsed.Description)
+		if err := validatePromotionDescription(merged.Description); err != nil {
+			return nil, err
+		}
 	}
 	if _, ok := patch["type"]; ok {
 		merged.Type = parsed.Type
@@ -717,96 +729,278 @@ func (s *MarketingService) DeletePromotion(ctx context.Context, id string) error
 
 // CalculateCartDiscount computes active stackable/non-stackable promotion discounts for checkout.
 func (s *MarketingService) CalculateCartDiscount(ctx context.Context, items []domain.CartCheckItem, cartTotal float64) (float64, []string, error) {
+	discount, _, promoIDs, err := s.CalculateCartPromotions(ctx, items, cartTotal)
+	return discount, promoIDs, err
+}
+
+// CalculateCartPromotions evaluates active promotions uniformly with targeting, item-discount deduplication,
+// scaling min-quantity fixed discounts, BOGO, stacking, and FREE_SHIPPING flags.
+func (s *MarketingService) CalculateCartPromotions(ctx context.Context, items []domain.CartCheckItem, cartTotal float64) (float64, bool, []string, error) {
 	if err := s.requireRepo(); err != nil {
-		return 0, nil, err
+		return 0, false, nil, err
 	}
 	promos, _, err := s.repo.ListPromotions(ctx, 1, 100, "", "", "", true)
 	if err != nil {
-		return 0, nil, err
+		return 0, false, nil, err
 	}
 	sort.Slice(promos, func(i, j int) bool { return promos[i].Priority > promos[j].Priority })
 
+	items = s.enrichCartCheckItems(ctx, items)
+	cartNetTotal := sumCartCheckItemsNet(items)
+	if len(items) == 0 && cartTotal > 0 {
+		cartNetTotal = round2(cartTotal)
+	}
+
 	totalDiscount := 0.0
+	freeShipping := false
 	var promoIDs []string
 	for _, p := range promos {
-		if !promotionConditionsMet(p, items, cartTotal) {
+		if p.UsageLimit != nil && *p.UsageLimit > 0 && p.UsageCount >= *p.UsageLimit {
 			continue
 		}
-		if len(p.ApplicableProductVariants) > 0 && !checkVariantTargets(items, p.ApplicableProductVariants) {
+		// Never combine a non-stackable lower-priority promo onto an already applied promotion.
+		if !p.Stackable && len(promoIDs) > 0 {
 			continue
 		}
-		eligibleTotal := cartTotal
-		if len(p.ApplicableProductVariants) > 0 {
-			eligibleTotal = sumCartCheckItems(filterVariantTargets(items, p.ApplicableProductVariants))
+
+		eligibleItems := eligiblePromotionItems(p, items)
+		if len(eligibleItems) == 0 {
+			continue
 		}
-		val, maxDisc := extractPromoActionValue(p)
-		d := 0.0
-		if strings.EqualFold(p.Type, "PERCENTAGE") {
-			d = (eligibleTotal * val) / 100.0
-			if maxDisc > 0 && d > maxDisc {
-				d = maxDisc
+		if !promotionConditionsMet(p, eligibleItems, items, cartNetTotal) {
+			continue
+		}
+
+		actType, val, maxDisc := extractPromoAction(p)
+		if actType == "FREE_SHIPPING" {
+			freeShipping = true
+			promoIDs = append(promoIDs, p.ID)
+			if !p.Stackable {
+				break
 			}
-		} else if strings.EqualFold(p.Type, "FIXED") {
-			d = val
+			continue
 		}
+
+		eligibleGross := sumCartCheckItemsGross(eligibleItems)
+		eligibleItemDiscounts := sumCartCheckItemsDiscounts(eligibleItems)
+		var eligibleQty int
+		for _, it := range eligibleItems {
+			eligibleQty += it.Quantity
+		}
+
+		grossDiscount := 0.0
+		switch actType {
+		case "PERCENTAGE_OFF", "PERCENTAGE":
+			grossDiscount = (eligibleGross * val) / 100.0
+			if maxDisc > 0 && grossDiscount > maxDisc {
+				grossDiscount = maxDisc
+			}
+			grossDiscount = math.Min(grossDiscount, eligibleGross)
+		case "FIXED_OFF", "FIXED":
+			minQty := findPromoMinQty(p)
+			if minQty > 0 {
+				multiplier := eligibleQty / minQty
+				grossDiscount = math.Min(val*float64(multiplier), eligibleGross)
+			} else {
+				grossDiscount = math.Min(val, eligibleGross)
+			}
+		case "BOGO":
+			unitPrices := make([]float64, 0, eligibleQty)
+			for _, it := range eligibleItems {
+				for q := 0; q < it.Quantity; q++ {
+					unitPrices = append(unitPrices, it.Price)
+				}
+			}
+			if len(unitPrices) >= 2 {
+				sort.Float64s(unitPrices)
+				freeUnits := len(unitPrices) / 2
+				for i := 0; i < freeUnits; i++ {
+					grossDiscount += unitPrices[i]
+				}
+			}
+		}
+
+		// Prevent double dipping: promotion yields only incremental savings above base item discounts on eligible items.
+		netExtra := round2(math.Max(0, round2(grossDiscount)-round2(eligibleItemDiscounts)))
+		remainingNet := round2(math.Max(0, cartNetTotal-totalDiscount))
+		d := round2(math.Min(netExtra, remainingNet))
 		if d > 0 {
-			totalDiscount += d
+			totalDiscount = round2(totalDiscount + d)
 			promoIDs = append(promoIDs, p.ID)
 			if !p.Stackable {
 				break
 			}
 		}
 	}
-	return totalDiscount, promoIDs, nil
+	return totalDiscount, freeShipping, promoIDs, nil
 }
 
-func promotionConditionsMet(p domain.Promotion, items []domain.CartCheckItem, cartTotal float64) bool {
-	totalQty := 0
-	for _, it := range items {
-		totalQty += it.Quantity
+func eligiblePromotionItems(p domain.Promotion, items []domain.CartCheckItem) []domain.CartCheckItem {
+	eligible := make([]domain.CartCheckItem, len(items))
+	copy(eligible, items)
+	if len(p.ExcludedProducts) > 0 {
+		eligible = excludeByProdIDs(eligible, p.ExcludedProducts)
+		if len(eligible) == 0 {
+			return nil
+		}
 	}
+	if len(p.ApplicableProductVariants) > 0 {
+		eligible = filterVariantTargets(eligible, p.ApplicableProductVariants)
+		if len(eligible) == 0 {
+			return nil
+		}
+	}
+	specTargets := extractPromoSpecificProductTargets(p)
+	if len(specTargets) > 0 {
+		eligible = filterVariantTargets(eligible, specTargets)
+		if len(eligible) == 0 {
+			return nil
+		}
+	} else if len(p.ApplicableProducts) > 0 {
+		eligible = filterByProdIDs(eligible, p.ApplicableProducts)
+		if len(eligible) == 0 {
+			return nil
+		}
+	} else if len(p.ApplicableCategories) > 0 || len(p.ApplicableBrands) > 0 {
+		if len(p.ApplicableCategories) > 0 {
+			eligible = filterByCategories(eligible, p.ApplicableCategories)
+		}
+		if len(p.ApplicableBrands) > 0 {
+			eligible = filterByBrands(eligible, p.ApplicableBrands)
+		}
+		if len(eligible) == 0 {
+			return nil
+		}
+	}
+	return eligible
+}
+
+func extractPromoSpecificProductTargets(p domain.Promotion) []domain.ProductVariantTarget {
 	var specProds []domain.ProductVariantTarget
+	for _, c := range p.Conditions {
+		typ, _ := c["type"].(string)
+		if typ != "SPECIFIC_PRODUCT" {
+			continue
+		}
+		vm, _ := c["variantMode"].(string)
+		var vids []string
+		if raw, ok := c["variantIds"].([]any); ok {
+			for _, r := range raw {
+				if s, ok := r.(string); ok {
+					vids = append(vids, s)
+				}
+			}
+		}
+		if pid, _ := c["value"].(string); strings.TrimSpace(pid) != "" {
+			specProds = append(specProds, domain.ProductVariantTarget{ProductID: pid, VariantMode: vm, VariantIDs: vids})
+		}
+		if rawPids, ok := c["productIds"].([]any); ok {
+			for _, r := range rawPids {
+				if s, ok := r.(string); ok && strings.TrimSpace(s) != "" {
+					specProds = append(specProds, domain.ProductVariantTarget{ProductID: s, VariantMode: vm, VariantIDs: vids})
+				}
+			}
+		}
+	}
+	return specProds
+}
+
+func findPromoMinQty(p domain.Promotion) int {
+	for _, c := range p.Conditions {
+		if typ, _ := c["type"].(string); typ == "MIN_QUANTITY" {
+			return asInt(c["value"])
+		}
+	}
+	return 0
+}
+
+func promotionConditionsMet(p domain.Promotion, eligibleItems, allItems []domain.CartCheckItem, cartNetTotal float64) bool {
+	eligibleQty := 0
+	for _, it := range eligibleItems {
+		eligibleQty += it.Quantity
+	}
+	specProds := extractPromoSpecificProductTargets(p)
+	if len(specProds) > 0 && !checkVariantTargets(eligibleItems, specProds) {
+		return false
+	}
 	for _, c := range p.Conditions {
 		typ, _ := c["type"].(string)
 		switch typ {
 		case "MIN_QUANTITY":
 			req := asInt(c["value"])
-			if req > 0 && totalQty < req {
+			if req > 0 && eligibleQty < req {
 				return false
 			}
 		case "MIN_ORDER_AMOUNT", "MIN_AMOUNT":
 			req := asFloat(c["value"])
-			if req > 0 && cartTotal < req {
+			if req > 0 && cartNetTotal < req {
 				return false
 			}
-		case "SPECIFIC_PRODUCT":
-			pid, _ := c["value"].(string)
-			vm, _ := c["variantMode"].(string)
-			var vids []string
-			if raw, ok := c["variantIds"].([]any); ok {
-				for _, r := range raw {
-					if s, ok := r.(string); ok {
-						vids = append(vids, s)
-					}
-				}
-			}
-			if pid != "" {
-				specProds = append(specProds, domain.ProductVariantTarget{ProductID: pid, VariantMode: vm, VariantIDs: vids})
+		case "CATEGORY":
+			cat, _ := c["value"].(string)
+			if cat != "" && len(filterByCategories(allItems, []string{cat})) == 0 {
+				return false
 			}
 		}
-	}
-	if len(specProds) > 0 && !checkVariantTargets(items, specProds) {
-		return false
 	}
 	return true
 }
 
-func extractPromoActionValue(p domain.Promotion) (float64, float64) {
+func extractPromoAction(p domain.Promotion) (string, float64, float64) {
+	actType := strings.ToUpper(strings.TrimSpace(p.Type))
 	if len(p.Actions) == 0 {
-		return 0, 0
+		return actType, 0, 0
 	}
 	a := p.Actions[0]
-	return asFloat(a["value"]), asFloat(a["maxDiscount"])
+	if rawType, _ := a["type"].(string); strings.TrimSpace(rawType) != "" {
+		actType = strings.ToUpper(strings.TrimSpace(rawType))
+	}
+	return actType, asFloat(a["value"]), asFloat(a["maxDiscount"])
+}
+
+func (s *MarketingService) enrichCartCheckItems(ctx context.Context, items []domain.CartCheckItem) []domain.CartCheckItem {
+	if s.catalogRepo == nil || len(items) == 0 {
+		return items
+	}
+	var missing []string
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if it.Category != "" && it.Brand != "" {
+			continue
+		}
+		pid := cartItemProductID(it)
+		if pid == "" {
+			continue
+		}
+		if _, ok := seen[pid]; !ok {
+			seen[pid] = struct{}{}
+			missing = append(missing, pid)
+		}
+	}
+	if len(missing) == 0 {
+		return items
+	}
+	prods, err := s.catalogRepo.FindProductsByRefs(ctx, missing, false)
+	if err != nil {
+		return items
+	}
+	meta := make(map[string]domain.Product, len(prods))
+	for _, p := range prods {
+		meta[p.ID] = p
+	}
+	out := make([]domain.CartCheckItem, len(items))
+	copy(out, items)
+	for i := range out {
+		if prod, ok := meta[cartItemProductID(out[i])]; ok {
+			if out[i].Category == "" {
+				out[i].Category = prod.Category
+			}
+			if out[i].Brand == "" {
+				out[i].Brand = prod.Brand
+			}
+		}
+	}
+	return out
 }
 
 func asInt(v any) int {
@@ -881,26 +1075,76 @@ func filterVariantTargets(items []domain.CartCheckItem, targets []domain.Product
 	return out
 }
 
+func cartItemProductID(it domain.CartCheckItem) string {
+	if it.ProductID != "" {
+		return it.ProductID
+	}
+	return it.ItemID
+}
+
 func filterByProdIDs(items []domain.CartCheckItem, ids []string) []domain.CartCheckItem {
 	var out []domain.CartCheckItem
 	for _, it := range items {
-		pid := it.ProductID
-		if pid == "" {
-			pid = it.ItemID
-		}
-		if containsStr(ids, pid) {
+		if containsStr(ids, cartItemProductID(it)) {
 			out = append(out, it)
 		}
 	}
 	return out
 }
 
-func sumCartCheckItems(items []domain.CartCheckItem) float64 {
+func excludeByProdIDs(items []domain.CartCheckItem, excluded []string) []domain.CartCheckItem {
+	var out []domain.CartCheckItem
+	for _, it := range items {
+		if !containsStr(excluded, cartItemProductID(it)) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func filterByCategories(items []domain.CartCheckItem, cats []string) []domain.CartCheckItem {
+	var out []domain.CartCheckItem
+	for _, it := range items {
+		if it.Category != "" && containsStr(cats, it.Category) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func filterByBrands(items []domain.CartCheckItem, brands []string) []domain.CartCheckItem {
+	var out []domain.CartCheckItem
+	for _, it := range items {
+		if it.Brand != "" && containsStr(brands, it.Brand) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func sumCartCheckItemsGross(items []domain.CartCheckItem) float64 {
 	total := 0.0
 	for _, it := range items {
 		total += it.Price * float64(it.Quantity)
 	}
-	return total
+	return round2(total)
+}
+
+func sumCartCheckItemsDiscounts(items []domain.CartCheckItem) float64 {
+	total := 0.0
+	for _, it := range items {
+		total += math.Max(0, it.Discount)
+	}
+	return round2(total)
+}
+
+func sumCartCheckItemsNet(items []domain.CartCheckItem) float64 {
+	total := 0.0
+	for _, it := range items {
+		gross := it.Price * float64(it.Quantity)
+		total += math.Max(0, gross-it.Discount)
+	}
+	return round2(total)
 }
 
 func parseISOOrDate(raw string) (time.Time, bool) {

@@ -66,7 +66,7 @@ func TestWebCatalogAndNavigation(t *testing.T) {
 		"/api/v1/web/categories/featured",
 		"/api/v1/web/categories/dropdown",
 		"/api/v1/web/sizes/dropdown",
-		"/api/v1/web/sliders",
+		"/api/v1/web/storefront-media",
 		"/api/v1/web/config/navigation",
 		"/api/v1/web/settings",
 		"/api/v1/web/payment-methods",

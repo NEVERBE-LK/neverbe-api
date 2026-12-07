@@ -58,6 +58,14 @@ func nullStringValue(s sql.NullString) string {
 	return s.String
 }
 
+func nullableString(s string) any {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil
+	}
+	return trimmed
+}
+
 func boolToTinyInt(b bool) int {
 	if b {
 		return 1

@@ -12,7 +12,7 @@ import (
 	"server/internal/domain"
 )
 
-// SettingsRepository manages app_settings, sliders, shipping_rules, templates, and otp_verifications.
+// SettingsRepository manages app_settings, storefront_media, shipping_rules, and otp_verifications.
 type SettingsRepository struct {
 	db *sql.DB
 }
@@ -52,73 +52,123 @@ func (r *SettingsRepository) UpsertAppSetting(ctx context.Context, ref, namespac
 	return err
 }
 
-// ==================== Sliders / Banners ====================
+// ==================== Storefront Media ====================
 
-func (r *SettingsRepository) ListSliders(ctx context.Context) ([]domain.Slider, error) {
-	rows, err := r.db.QueryContext(
-		ctx,
-		`SELECT ref, file_name, url, sort_order, created_at
-		 FROM sliders ORDER BY sort_order ASC, created_at ASC`,
-	)
+func scanStorefrontMedia(row interface{ Scan(...any) error }) (*domain.StorefrontMedia, error) {
+	var m domain.StorefrontMedia
+	var eyebrow, subtitle, ctaLabel, ctaHref, secLabel, secHref sql.NullString
+	var createdAt, updatedAt sql.NullTime
+	if err := row.Scan(
+		&m.ID, &m.Slot, &eyebrow, &m.Title, &subtitle,
+		&ctaLabel, &ctaHref, &secLabel, &secHref,
+		&m.ImageURL, &m.AltText, &m.FileName, &m.SortOrder, &m.IsActive,
+		&createdAt, &updatedAt,
+	); err != nil {
+		return nil, err
+	}
+	m.Eyebrow = nullStringValue(eyebrow)
+	m.Subtitle = nullStringValue(subtitle)
+	m.CTALabel = nullStringValue(ctaLabel)
+	m.CTAHref = nullStringValue(ctaHref)
+	m.SecondaryCTALabel = nullStringValue(secLabel)
+	m.SecondaryCTAHref = nullStringValue(secHref)
+	m.CreatedAt = formatTime(createdAt)
+	m.UpdatedAt = formatTime(updatedAt)
+	return &m, nil
+}
+
+func (r *SettingsRepository) ListStorefrontMedia(ctx context.Context, slot string, activeOnly bool) ([]domain.StorefrontMedia, error) {
+	query := `SELECT ref, slot, eyebrow, title, subtitle, cta_label, cta_href, secondary_cta_label, secondary_cta_href,
+	                 image_url, alt_text, file_name, sort_order, is_active, created_at, updated_at
+	          FROM storefront_media WHERE 1=1`
+	args := make([]any, 0, 2)
+	if slot != "" {
+		query += ` AND slot = ?`
+		args = append(args, slot)
+	}
+	if activeOnly {
+		query += ` AND is_active = 1`
+	}
+	query += ` ORDER BY sort_order ASC, id ASC`
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	list := make([]domain.Slider, 0)
+	list := make([]domain.StorefrontMedia, 0)
 	for rows.Next() {
-		var s domain.Slider
-		var createdAt sql.NullTime
-		if err := rows.Scan(&s.ID, &s.FileName, &s.URL, &s.SortOrder, &createdAt); err != nil {
+		item, err := scanStorefrontMedia(rows)
+		if err != nil {
 			return nil, err
 		}
-		s.CreatedAt = formatTime(createdAt)
-		list = append(list, s)
+		list = append(list, *item)
 	}
 	return list, rows.Err()
 }
 
-func (r *SettingsRepository) CreateSlider(ctx context.Context, s domain.Slider) (*domain.Slider, error) {
+func (r *SettingsRepository) FindStorefrontMediaByRef(ctx context.Context, ref string) (*domain.StorefrontMedia, error) {
+	row := r.db.QueryRowContext(
+		ctx,
+		`SELECT ref, slot, eyebrow, title, subtitle, cta_label, cta_href, secondary_cta_label, secondary_cta_href,
+		        image_url, alt_text, file_name, sort_order, is_active, created_at, updated_at
+		 FROM storefront_media WHERE ref = ? LIMIT 1`,
+		ref,
+	)
+	return scanStorefrontMedia(row)
+}
+
+func (r *SettingsRepository) CreateStorefrontMedia(ctx context.Context, m domain.StorefrontMedia) (*domain.StorefrontMedia, error) {
 	now := time.Now().UTC()
 	var createdRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO sliders (ref, file_name, url, sort_order, created_at) VALUES (?, ?, ?, ?, ?)`,
-			auth.NewTempRef(), s.FileName, s.URL, s.SortOrder, now,
+			`INSERT INTO storefront_media
+			 (ref, slot, eyebrow, title, subtitle, cta_label, cta_href, secondary_cta_label, secondary_cta_href,
+			  image_url, alt_text, file_name, sort_order, is_active, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			auth.NewTempRef(), m.Slot, nullableString(m.Eyebrow), m.Title, nullableString(m.Subtitle),
+			nullableString(m.CTALabel), nullableString(m.CTAHref), nullableString(m.SecondaryCTALabel), nullableString(m.SecondaryCTAHref),
+			m.ImageURL, m.AltText, m.FileName, m.SortOrder, boolToTinyInt(m.IsActive), now, now,
 		)
 		if err != nil {
 			return err
 		}
 		id, _ := res.LastInsertId()
-		createdRef, err = database.AssignRefTx(ctx, tx, "sliders", id, auth.RefPrefixSlider)
+		createdRef, err = database.AssignRefTx(ctx, tx, "storefront_media", id, auth.RefPrefixStorefrontMedia)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.ID = createdRef
-	s.CreatedAt = formatRequiredTime(now)
-	return &s, nil
+	m.ID = createdRef
+	m.CreatedAt = formatRequiredTime(now)
+	m.UpdatedAt = formatRequiredTime(now)
+	return &m, nil
 }
 
-func (r *SettingsRepository) FindSliderByRef(ctx context.Context, ref string) (*domain.Slider, error) {
-	var s domain.Slider
-	var createdAt sql.NullTime
-	err := r.db.QueryRowContext(
+func (r *SettingsRepository) UpdateStorefrontMedia(ctx context.Context, ref string, m domain.StorefrontMedia) (*domain.StorefrontMedia, error) {
+	_, err := r.db.ExecContext(
 		ctx,
-		`SELECT ref, file_name, url, sort_order, created_at FROM sliders WHERE ref = ? LIMIT 1`,
-		ref,
-	).Scan(&s.ID, &s.FileName, &s.URL, &s.SortOrder, &createdAt)
+		`UPDATE storefront_media
+		 SET slot = ?, eyebrow = ?, title = ?, subtitle = ?, cta_label = ?, cta_href = ?,
+		     secondary_cta_label = ?, secondary_cta_href = ?, image_url = ?, alt_text = ?,
+		     file_name = ?, sort_order = ?, is_active = ?, updated_at = UTC_TIMESTAMP(3)
+		 WHERE ref = ?`,
+		m.Slot, nullableString(m.Eyebrow), m.Title, nullableString(m.Subtitle),
+		nullableString(m.CTALabel), nullableString(m.CTAHref), nullableString(m.SecondaryCTALabel), nullableString(m.SecondaryCTAHref),
+		m.ImageURL, m.AltText, m.FileName, m.SortOrder, boolToTinyInt(m.IsActive), ref,
+	)
 	if err != nil {
 		return nil, err
 	}
-	s.CreatedAt = formatTime(createdAt)
-	return &s, nil
+	return r.FindStorefrontMediaByRef(ctx, ref)
 }
 
-func (r *SettingsRepository) DeleteSlider(ctx context.Context, ref string) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM sliders WHERE ref = ?`, ref)
+func (r *SettingsRepository) DeleteStorefrontMedia(ctx context.Context, ref string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM storefront_media WHERE ref = ?`, ref)
 	return err
 }
 

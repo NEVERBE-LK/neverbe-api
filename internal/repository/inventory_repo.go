@@ -157,13 +157,32 @@ func RestoreStockTx(ctx context.Context, tx *sql.Tx, productRef, variantRef, siz
 	return RecalculateProductStockTx(ctx, tx, prodID)
 }
 
-// RecalculateProductStockTx updates products.total_stock and products.in_stock from stock_inventory sums.
+// RecalculateProductStockTx updates products.total_stock and products.in_stock from positive stock_inventory
+// quantities across active stock locations and active product variants so minus stock in one size never hides
+// positive sellable stock in another size.
 func RecalculateProductStockTx(ctx context.Context, tx *sql.Tx, prodID uint64) error {
 	_, err := tx.ExecContext(
 		ctx,
 		`UPDATE products p
-		 SET total_stock = COALESCE((SELECT SUM(si.quantity) FROM stock_inventory si WHERE si.product_id = p.id), 0),
-		     in_stock = CASE WHEN COALESCE((SELECT SUM(si.quantity) FROM stock_inventory si WHERE si.product_id = p.id), 0) > 0 THEN 1 ELSE 0 END,
+		 SET total_stock = COALESCE((
+		         SELECT SUM(CASE WHEN si.quantity > 0 THEN si.quantity ELSE 0 END)
+		         FROM stock_inventory si
+		         INNER JOIN stocks s ON s.id = si.stock_id
+		         LEFT JOIN product_variants pv ON pv.product_id = si.product_id AND pv.ref = si.variant_ref
+		         WHERE si.product_id = p.id
+		           AND s.is_deleted = 0 AND s.status = 1
+		           AND (pv.id IS NULL OR (pv.is_deleted = 0 AND pv.status = 1))
+		     ), 0),
+		     in_stock = CASE WHEN EXISTS (
+		         SELECT 1
+		         FROM stock_inventory si
+		         INNER JOIN stocks s ON s.id = si.stock_id
+		         LEFT JOIN product_variants pv ON pv.product_id = si.product_id AND pv.ref = si.variant_ref
+		         WHERE si.product_id = p.id
+		           AND s.is_deleted = 0 AND s.status = 1
+		           AND (pv.id IS NULL OR (pv.is_deleted = 0 AND pv.status = 1))
+		           AND si.quantity > 0
+		     ) THEN 1 ELSE 0 END,
 		     updated_at = UTC_TIMESTAMP(3)
 		 WHERE p.id = ?`,
 		prodID,

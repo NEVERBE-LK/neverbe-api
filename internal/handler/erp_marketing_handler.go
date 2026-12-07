@@ -110,7 +110,6 @@ func (h *ERPMarketingHandler) ListCoupons(c *gin.Context) {
 
 func (h *ERPMarketingHandler) CreateCoupon(c *gin.Context) {
 	var input domain.Coupon
-	input.Status = "ACTIVE"
 	input.IsActive = true
 	if err := httputil.BindPayload(c, &input); err != nil {
 		response.HandleError(c, err)
@@ -211,7 +210,6 @@ func (h *ERPMarketingHandler) GetPromotion(c *gin.Context) {
 
 func (h *ERPMarketingHandler) CreatePromotion(c *gin.Context) {
 	var input domain.Promotion
-	input.Status = "ACTIVE"
 	input.IsActive = true
 	if err := httputil.BindPayload(c, &input); err != nil {
 		response.HandleError(c, err)

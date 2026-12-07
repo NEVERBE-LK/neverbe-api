@@ -395,27 +395,32 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 		custID = o.Customer.ID
 	}
 
-	// Validate optional coupon
+	// Validate optional coupon (cannot be stacked with combo deals)
 	var couponDisc float64
 	freeShipping := false
-	if strings.TrimSpace(o.CouponCode) != "" && s.mktSvc != nil {
-		chkUser := userIDStr
-		if chkUser == "" {
-			chkUser = custID
+	if strings.TrimSpace(o.CouponCode) != "" {
+		if hasComboItems {
+			return nil, apperror.BadRequest("Coupons cannot be combined with combo deals")
 		}
-		res, err := s.mktSvc.ValidateCoupon(ctx, o.CouponCode, chkUser, serverCartTotal, cartItems, custEmail, userPhone)
-		if err != nil {
-			return nil, err
-		}
-		if !res.Valid {
-			return nil, apperror.BadRequest("Coupon Invalid: " + res.Message)
-		}
-		couponDisc = res.Discount
-		if res.Coupon != nil {
-			o.AppliedCouponID = res.Coupon.ID
-			o.CouponCode = res.Coupon.Code
-			if strings.EqualFold(res.Coupon.DiscountType, "FREE_SHIPPING") {
-				freeShipping = true
+		if s.mktSvc != nil {
+			chkUser := userIDStr
+			if chkUser == "" {
+				chkUser = custID
+			}
+			res, err := s.mktSvc.ValidateCoupon(ctx, o.CouponCode, chkUser, serverCartTotal, cartItems, custEmail, userPhone)
+			if err != nil {
+				return nil, err
+			}
+			if !res.Valid {
+				return nil, apperror.BadRequest("Coupon Invalid: " + res.Message)
+			}
+			couponDisc = res.Discount
+			if res.Coupon != nil {
+				o.AppliedCouponID = res.Coupon.ID
+				o.CouponCode = res.Coupon.Code
+				if strings.EqualFold(res.Coupon.DiscountType, "FREE_SHIPPING") {
+					freeShipping = true
+				}
 			}
 		}
 	}
@@ -424,7 +429,11 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 	var promoDisc float64
 	var promoIDs []string
 	if !hasComboItems && s.mktSvc != nil {
-		promoDisc, promoIDs, _ = s.mktSvc.CalculateCartDiscount(ctx, cartItems, serverCartTotal)
+		var promoFreeShipping bool
+		promoDisc, promoFreeShipping, promoIDs, _ = s.mktSvc.CalculateCartPromotions(ctx, cartItems, serverCartTotal)
+		if promoFreeShipping {
+			freeShipping = true
+		}
 	}
 	couponDisc = round2(math.Min(couponDisc, serverCartTotal))
 	promoDisc = round2(math.Min(promoDisc, math.Max(0, serverCartTotal-couponDisc)))
@@ -713,21 +722,41 @@ func (s *WebCheckoutService) resolveAuthoritativeOrderItems(ctx context.Context,
 }
 
 func validateComboItemsAndApplyPricing(items []domain.OrderItem, indices []int, combo *domain.ComboProduct) error {
-	itemRules := make(map[string]domain.ComboItem, len(combo.Items))
+	rulesByProd := make(map[string][]domain.ComboItem, len(combo.Items))
+	requiredQtyByProd := make(map[string]int, len(combo.Items))
+	allowedQtyByProd := make(map[string]int, len(combo.Items))
 	for _, ci := range combo.Items {
-		itemRules[ci.ProductID] = ci
+		rulesByProd[ci.ProductID] = append(rulesByProd[ci.ProductID], ci)
+		slotQty := ci.Quantity
+		if slotQty <= 0 {
+			slotQty = 1
+		}
+		allowedQtyByProd[ci.ProductID] += slotQty
+		if ci.Required {
+			requiredQtyByProd[ci.ProductID] += slotQty
+		}
 	}
 
 	foundQtyByProd := make(map[string]int, len(indices))
 	var groupGross float64
 	for _, idx := range indices {
 		it := &items[idx]
-		rule, ok := itemRules[it.ItemID]
-		if !ok {
+		rules, ok := rulesByProd[it.ItemID]
+		if !ok || len(rules) == 0 {
 			return apperror.BadRequest(fmt.Sprintf("Bundle %q does not include %q.", combo.Name, it.Name))
 		}
-		if strings.EqualFold(rule.VariantMode, "SPECIFIC_VARIANTS") && len(rule.VariantIDs) > 0 && !containsStr(rule.VariantIDs, it.VariantID) {
+		variantAllowed := false
+		for _, rule := range rules {
+			if !strings.EqualFold(rule.VariantMode, "SPECIFIC_VARIANTS") || len(rule.VariantIDs) == 0 || containsStr(rule.VariantIDs, it.VariantID) {
+				variantAllowed = true
+				break
+			}
+		}
+		if !variantAllowed {
 			return apperror.BadRequest(fmt.Sprintf("Selected variant for %q is not valid for bundle %q.", it.Name, combo.Name))
+		}
+		if it.Quantity <= 0 {
+			return apperror.BadRequest(fmt.Sprintf("Invalid quantity for bundle item %q.", it.Name))
 		}
 		foundQtyByProd[it.ItemID] += it.Quantity
 		it.ComboID = combo.ID
@@ -738,24 +767,26 @@ func validateComboItemsAndApplyPricing(items []domain.OrderItem, indices []int, 
 	}
 
 	bundleCount := 0
-	for _, ci := range combo.Items {
-		slotQty := ci.Quantity
-		if slotQty <= 0 {
-			slotQty = 1
+	for pid, reqQty := range requiredQtyByProd {
+		got := foundQtyByProd[pid]
+		if got < reqQty || got%reqQty != 0 {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q item quantities do not match the bundle offer — please remove it and add the bundle again.", combo.Name))
 		}
-		got := foundQtyByProd[ci.ProductID]
-		if ci.Required && got < slotQty {
-			return apperror.BadRequest(fmt.Sprintf("Bundle %q is incomplete — please remove it and add the bundle again.", combo.Name))
-		}
-		if got > 0 {
-			b := got / slotQty
-			if bundleCount == 0 || b < bundleCount {
-				bundleCount = b
-			}
+		b := got / reqQty
+		if bundleCount == 0 {
+			bundleCount = b
+		} else if b != bundleCount {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q item quantities are mismatched — please remove it and add the bundle again.", combo.Name))
 		}
 	}
 	if bundleCount <= 0 {
 		bundleCount = 1
+	}
+	for pid, got := range foundQtyByProd {
+		maxAllowed := bundleCount * allowedQtyByProd[pid]
+		if got > maxAllowed {
+			return apperror.BadRequest(fmt.Sprintf("Bundle %q contains extra items outside the bundle offer.", combo.Name))
+		}
 	}
 
 	targetNet := round2(combo.ComboPrice * float64(bundleCount))

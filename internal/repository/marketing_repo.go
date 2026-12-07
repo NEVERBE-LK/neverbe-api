@@ -348,6 +348,21 @@ func (r *MarketingRepository) SoftDeleteCombo(ctx context.Context, ref string) e
 	return nil
 }
 
+func applyMarketingStatusFilter(where *string, statusFilter string, args *[]any) {
+	sf := strings.ToUpper(strings.TrimSpace(statusFilter))
+	switch sf {
+	case "", "ALL":
+		return
+	case "ACTIVE", "TRUE", "1":
+		*where += " AND is_active = 1"
+	case "INACTIVE", "FALSE", "0":
+		*where += " AND is_active = 0"
+	default:
+		*where += " AND UPPER(status) = ?"
+		*args = append(*args, sf)
+	}
+}
+
 // ==================== Coupons ====================
 
 func (r *MarketingRepository) ListCoupons(ctx context.Context, page, size int, statusFilter, search string, activePublicOnly bool) ([]domain.Coupon, int, error) {
@@ -361,9 +376,8 @@ func (r *MarketingRepository) ListCoupons(ctx context.Context, page, size int, s
 	var args []any
 	if activePublicOnly {
 		where += " AND is_active = 1 AND UPPER(status) = 'ACTIVE' AND (start_date IS NULL OR start_date <= UTC_TIMESTAMP(3)) AND (end_date IS NULL OR end_date >= UTC_TIMESTAMP(3))"
-	} else if statusFilter != "" {
-		where += " AND UPPER(status) = ?"
-		args = append(args, strings.ToUpper(statusFilter))
+	} else {
+		applyMarketingStatusFilter(&where, statusFilter, &args)
 	}
 	if search != "" {
 		like := "%" + strings.ToLower(strings.TrimSpace(search)) + "%"
@@ -621,13 +635,12 @@ func (r *MarketingRepository) ListPromotions(ctx context.Context, page, size int
 	var args []any
 	if activeOnly {
 		where += " AND is_active = 1 AND UPPER(status) = 'ACTIVE' AND (start_date IS NULL OR start_date <= UTC_TIMESTAMP(3)) AND (end_date IS NULL OR end_date >= UTC_TIMESTAMP(3))"
-	} else if statusFilter != "" {
-		where += " AND UPPER(status) = ?"
-		args = append(args, strings.ToUpper(statusFilter))
+	} else {
+		applyMarketingStatusFilter(&where, statusFilter, &args)
 	}
-	if promoType != "" {
+	if pt := strings.TrimSpace(promoType); pt != "" && !strings.EqualFold(pt, "ALL") {
 		where += " AND UPPER(type) = ?"
-		args = append(args, strings.ToUpper(promoType))
+		args = append(args, strings.ToUpper(pt))
 	}
 	if search != "" {
 		like := "%" + strings.ToLower(strings.TrimSpace(search)) + "%"

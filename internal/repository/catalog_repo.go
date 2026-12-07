@@ -778,7 +778,7 @@ func (r *CatalogRepository) UpdateProduct(ctx context.Context, ref string, p dom
 			    thumbnail_url = ?, thumbnail_file = ?, thumbnail_order = ?,
 			    weight = ?, buying_price = ?, selling_price = ?, market_price = ?, discount = ?,
 			    listing = ?, status = ?, tags = ?, gender = ?, occasion = ?, style = ?, season = ?,
-			    fit = ?, material = ?, available_sizes = ?, total_stock = ?, in_stock = ?,
+			    fit = ?, material = ?, available_sizes = ?,
 			    updated_at = UTC_TIMESTAMP(3)
 			 WHERE id = ?`,
 			p.Name, strings.ToLower(p.Name), emptyToNull(p.Category), emptyToNull(p.Brand), emptyToNull(p.Description),
@@ -792,14 +792,19 @@ func (r *CatalogRepository) UpdateProduct(ctx context.Context, ref string, p dom
 			marshalJSONOrNull(p.Season),
 			emptyToNull(p.Fit), emptyToNull(p.Material),
 			marshalJSONRequired(p.AvailableSizes, "[]"),
-			p.TotalStock, boolToTinyInt(p.InStock),
 			internalID,
 		); err != nil {
 			return err
 		}
 
 		if p.Variants != nil {
-			return syncVariantsTx(ctx, tx, internalID, p.Variants)
+			if err := syncVariantsTx(ctx, tx, internalID, p.Variants); err != nil {
+				return err
+			}
+			var hasInv int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM stock_inventory WHERE product_id = ?`, internalID).Scan(&hasInv); err == nil && hasInv > 0 {
+				return RecalculateProductStockTx(ctx, tx, internalID)
+			}
 		}
 		return nil
 	})
@@ -815,19 +820,33 @@ func (r *CatalogRepository) SoftDeleteProduct(ctx context.Context, ref string) e
 }
 
 func (r *CatalogRepository) SoftDeleteVariant(ctx context.Context, productRef, variantRef string) (bool, error) {
-	res, err := r.db.ExecContext(
-		ctx,
-		`UPDATE product_variants pv
-		 INNER JOIN products p ON p.id = pv.product_id
-		 SET pv.is_deleted = 1, p.updated_at = UTC_TIMESTAMP(3)
-		 WHERE p.ref = ? AND pv.ref = ? AND pv.is_deleted = 0`,
-		productRef, variantRef,
-	)
-	if err != nil {
-		return false, err
-	}
-	affected, _ := res.RowsAffected()
-	return affected > 0, nil
+	var deleted bool
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		var prodID uint64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM products WHERE ref = ? AND is_deleted = 0 LIMIT 1`, productRef).Scan(&prodID); err != nil {
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			return err
+		}
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE product_variants
+			 SET is_deleted = 1
+			 WHERE product_id = ? AND ref = ? AND is_deleted = 0`,
+			prodID, variantRef,
+		)
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		if affected > 0 {
+			deleted = true
+			return RecalculateProductStockTx(ctx, tx, prodID)
+		}
+		return nil
+	})
+	return deleted, err
 }
 
 func (r *CatalogRepository) FindApprovedPOProductRefs(ctx context.Context) (map[string]bool, error) {
@@ -954,8 +973,11 @@ func (r *CatalogRepository) GetOnlineStockRef(ctx context.Context) string {
 		var m map[string]any
 		if json.Unmarshal(raw, &m) == nil {
 			for _, key := range []string{"onlineStockId", "stockId", "defaultStockId"} {
-				if v, ok := m[key].(string); ok && v != "" {
-					return v
+				if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+					var activeRef string
+					if r.db.QueryRowContext(ctx, `SELECT ref FROM stocks WHERE ref = ? AND status = 1 AND is_deleted = 0 LIMIT 1`, strings.TrimSpace(v)).Scan(&activeRef) == nil && activeRef != "" {
+						return activeRef
+					}
 				}
 			}
 		}
@@ -965,6 +987,47 @@ func (r *CatalogRepository) GetOnlineStockRef(ctx context.Context) string {
 		return fallbackRef
 	}
 	return "MAIN"
+}
+
+// FindPositiveOnlineStockByProductRefs returns total positive sellable stock per product ref
+// for products that have stock_inventory records at the configured active stock location.
+func (r *CatalogRepository) FindPositiveOnlineStockByProductRefs(ctx context.Context, productRefs []string, onlineStockRef string) (map[string]int, error) {
+	if len(productRefs) == 0 {
+		return map[string]int{}, nil
+	}
+	args := make([]any, 0, len(productRefs)+1)
+	args = append(args, onlineStockRef)
+	for _, ref := range productRefs {
+		args = append(args, ref)
+	}
+	rows, err := r.db.QueryContext(
+		ctx,
+		`SELECT p.ref, COALESCE(SUM(CASE WHEN si.quantity > 0 THEN si.quantity ELSE 0 END), 0) AS qty
+		 FROM stock_inventory si
+		 INNER JOIN products p ON p.id = si.product_id
+		 INNER JOIN stocks s ON s.id = si.stock_id
+		 LEFT JOIN product_variants pv ON pv.product_id = si.product_id AND pv.ref = si.variant_ref
+		 WHERE s.is_deleted = 0 AND s.status = 1
+		   AND s.ref = ?
+		   AND p.ref IN (`+placeholders(len(productRefs))+`)
+		   AND (pv.id IS NULL OR (pv.is_deleted = 0 AND pv.status = 1))
+		 GROUP BY p.ref`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]int, len(productRefs))
+	for rows.Next() {
+		var ref string
+		var qty int
+		if rows.Scan(&ref, &qty) == nil && ref != "" {
+			out[ref] = qty
+		}
+	}
+	return out, rows.Err()
 }
 
 func (r *CatalogRepository) GetStockQuantity(ctx context.Context, productRef, variantRef, size, stockRef string) (int, error) {

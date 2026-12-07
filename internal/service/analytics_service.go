@@ -1070,8 +1070,18 @@ func (s *AnalyticsService) GenerateDescription(ctx context.Context, input domain
 	if strings.TrimSpace(input.Name) == "" {
 		return "", apperror.BadRequest("Product name is required")
 	}
+	isPromotion := strings.EqualFold(strings.TrimSpace(input.Category), "Promotion")
+	maxLen := input.MaxLength
+	if isPromotion && (maxLen <= 0 || maxLen > MaxPromotionDescriptionLength) {
+		maxLen = MaxPromotionDescriptionLength
+	}
+
 	var details []string
-	details = append(details, "Product: "+strings.TrimSpace(input.Name))
+	if isPromotion {
+		details = append(details, "Campaign: "+strings.TrimSpace(input.Name))
+	} else {
+		details = append(details, "Product: "+strings.TrimSpace(input.Name))
+	}
 	if strings.TrimSpace(input.Brand) != "" {
 		details = append(details, "Brand: "+strings.TrimSpace(input.Brand))
 	}
@@ -1085,7 +1095,20 @@ func (s *AnalyticsService) GenerateDescription(ctx context.Context, input domain
 		details = append(details, "Tags/Keywords: "+strings.Join(input.Tags, ", "))
 	}
 
-	prompt := fmt.Sprintf(`You are a professional e-commerce copywriter for a Sri Lankan fashion/lifestyle brand called NeverBe.
+	var prompt string
+	if isPromotion {
+		prompt = fmt.Sprintf(`You are a copywriter for a Sri Lankan footwear & apparel store called NeverBe.
+
+Write a short, punchy campaign description based on:
+%s
+
+Requirements:
+- Plain text only (no markdown, no headings, no bullet lists, no quotes)
+- 1-2 short sentences highlighting the offer clearly
+- Strictly %d characters or fewer including spaces
+- Output ONLY the description text`, strings.Join(details, "\n"), maxLen)
+	} else {
+		prompt = fmt.Sprintf(`You are a professional e-commerce copywriter for a Sri Lankan fashion/lifestyle brand called NeverBe.
 
 Write a compelling, SEO-friendly product description in Markdown format based on these details:
 %s
@@ -1098,8 +1121,36 @@ Requirements:
 - Tone: modern, premium, slightly aspirational
 - Do NOT include the product name as a heading at the top
 - Output ONLY the markdown description, nothing else`, strings.Join(details, "\n"))
+	}
 
-	return s.callGemini(ctx, "gemini-2.5-flash", prompt)
+	desc, err := s.callGemini(ctx, "gemini-2.5-flash", prompt)
+	if err != nil {
+		return "", err
+	}
+	if maxLen > 0 {
+		desc = trimToMaxRunes(desc, maxLen)
+	}
+	return desc, nil
+}
+
+func trimToMaxRunes(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if maxLen <= 0 || len(runes) <= maxLen {
+		return s
+	}
+	if maxLen == 1 {
+		return string(runes[:1])
+	}
+	clipped := string(runes[:maxLen-1])
+	if idx := strings.LastIndexAny(clipped, " .!;"); idx > maxLen/2 {
+		clipped = clipped[:idx]
+	}
+	clipped = strings.TrimRight(strings.TrimSpace(clipped), ",;:-.")
+	if clipped == "" {
+		return string(runes[:maxLen])
+	}
+	return clipped + "."
 }
 
 func (s *AnalyticsService) SuggestAttributes(ctx context.Context, input domain.SuggestAttributesInput) (*domain.SuggestAttributesOutput, error) {

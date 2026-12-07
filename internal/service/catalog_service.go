@@ -1020,6 +1020,9 @@ func (s *CatalogService) GetWebStock(ctx context.Context, productRef, variantRef
 	if err != nil {
 		return 0, apperror.Internal("Failed to fetch stock", err)
 	}
+	if qty < 0 {
+		qty = 0
+	}
 	return qty, nil
 }
 
@@ -1037,6 +1040,9 @@ func (s *CatalogService) GetWebBatchStock(ctx context.Context, productRef, varia
 		if err != nil {
 			return nil, apperror.Internal("Failed to fetch stock", err)
 		}
+		if qty < 0 {
+			qty = 0
+		}
 		out[sz] = qty
 	}
 	return out, nil
@@ -1046,6 +1052,15 @@ func (s *CatalogService) GetWebBatchStock(ctx context.Context, productRef, varia
 
 func (s *CatalogService) enrichWebProducts(ctx context.Context, products []domain.Product) []domain.Product {
 	approvedPO, _ := s.repo.FindApprovedPOProductRefs(ctx)
+	productRefs := make([]string, 0, len(products))
+	for _, p := range products {
+		if p.ID != "" {
+			productRefs = append(productRefs, p.ID)
+		}
+	}
+	onlineStockRef := s.repo.GetOnlineStockRef(ctx)
+	liveStock, err := s.repo.FindPositiveOnlineStockByProductRefs(ctx, productRefs, onlineStockRef)
+	hasLiveStock := err == nil
 	ninetyDaysAgo := time.Now().UTC().AddDate(0, 0, -90)
 
 	out := make([]domain.Product, len(products))
@@ -1054,6 +1069,12 @@ func (s *CatalogService) enrichWebProducts(ctx context.Context, products []domai
 		p.Gender = deriveGenderFromTags(p.Tags)
 		if t, err := time.Parse(time.RFC3339, p.CreatedAt); err == nil {
 			p.IsNewArrival = !t.Before(ninetyDaysAgo)
+		}
+		if hasLiveStock {
+			if qty, ok := liveStock[p.ID]; ok {
+				p.TotalStock = qty
+				p.InStock = qty > 0
+			}
 		}
 		p.IsRestockingSoon = !p.InStock && approvedPO[p.ID]
 		out[i] = p

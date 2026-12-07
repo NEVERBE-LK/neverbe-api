@@ -1,12 +1,23 @@
 package domain
 
-// Slider represents a storefront hero/banner image (`sliders` table).
-type Slider struct {
-	ID        string `json:"id"`
-	FileName  string `json:"fileName"`
-	URL       string `json:"url"`
-	SortOrder int    `json:"order"`
-	CreatedAt string `json:"createdAt"`
+// StorefrontMedia represents dynamic visual slots on the storefront (`storefront_media` table).
+type StorefrontMedia struct {
+	ID                string `json:"id"`
+	Slot              string `json:"slot"` // hero_slide | category_card | editorial_feature | banner
+	Eyebrow           string `json:"eyebrow"`
+	Title             string `json:"title"`
+	Subtitle          string `json:"subtitle"`
+	CTALabel          string `json:"ctaLabel"`
+	CTAHref           string `json:"ctaHref"`
+	SecondaryCTALabel string `json:"secondaryCtaLabel"`
+	SecondaryCTAHref  string `json:"secondaryCtaHref"`
+	ImageURL          string `json:"imageUrl"`
+	AltText           string `json:"altText"`
+	FileName          string `json:"fileName"`
+	SortOrder         int    `json:"order"`
+	IsActive          bool   `json:"isActive"`
+	CreatedAt         string `json:"createdAt"`
+	UpdatedAt         string `json:"updatedAt"`
 }
 
 // NavigationConfig defines header, footer, and social links (`app_settings` ref=`site_navigation`).

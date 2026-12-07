@@ -21,7 +21,7 @@ import (
 	"server/internal/storage"
 )
 
-// SettingsService manages ERP settings, tax config, sliders/banners, navigation, and shipping rules.
+// SettingsService manages ERP settings, tax config, storefront media, navigation, and shipping rules.
 type SettingsService struct {
 	repo        *repository.SettingsRepository
 	catalogRepo *repository.CatalogRepository
@@ -162,79 +162,195 @@ func (s *SettingsService) SaveNavigationConfig(ctx context.Context, cfg domain.N
 	return nil
 }
 
-// ==================== Banners / Sliders ====================
+// ==================== Media Uploads & Storefront Media ====================
+
+// MaxStorefrontMediaBytes limits each uploaded storefront media file to 200 KB.
+const MaxStorefrontMediaBytes = 200 * 1024
 
 var nonAlnumRegexp = regexp.MustCompile(`[^a-zA-Z0-9.]`)
 
-func (s *SettingsService) ListBanners(ctx context.Context) ([]domain.Slider, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	list, err := s.repo.ListSliders(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load banners", err)
-	}
-	return list, nil
-}
-
-func (s *SettingsService) AddBanner(ctx context.Context, pathPrefix string, file *httputil.UploadedFile) (*domain.Slider, error) {
-	if err := s.requireRepo(); err != nil {
-		return nil, err
-	}
-	if file == nil {
-		return nil, apperror.BadRequest("Banner image is required")
-	}
+func (s *SettingsService) uploadImageToR2(ctx context.Context, folder string, file *httputil.UploadedFile) (string, error) {
 	if s.r2 == nil {
-		return nil, apperror.ServiceUnavailable("Storage client is not configured")
+		return "", apperror.ServiceUnavailable("Storage client is not configured")
 	}
-
-	cleanPrefix := strings.Trim(pathPrefix, "/")
+	cleanPrefix := strings.Trim(folder, "/")
 	if cleanPrefix == "" {
-		cleanPrefix = "sliders"
+		cleanPrefix = "website"
 	}
-	cleanName := strings.Split(nonAlnumRegexp.ReplaceAllString(file.Filename, "_"), ".")[0]
-	key := fmt.Sprintf("%s/%d_%s%s", cleanPrefix, time.Now().UnixMilli(), cleanName, safeFileExt(file.Filename))
 	ct := file.ContentType
 	if ct == "" {
 		ct = http.DetectContentType(file.Data)
 	}
+	if !strings.HasPrefix(strings.ToLower(ct), "image/") {
+		return "", apperror.BadRequest("Uploaded file must be a valid image")
+	}
+	cleanName := strings.Split(nonAlnumRegexp.ReplaceAllString(file.Filename, "_"), ".")[0]
+	if cleanName == "" {
+		cleanName = "media"
+	}
+	key := fmt.Sprintf("%s/%d_%s%s", cleanPrefix, time.Now().UnixMilli(), cleanName, safeFileExt(file.Filename))
 	url, err := s.r2.Upload(ctx, key, bytes.NewReader(file.Data), ct)
 	if err != nil {
-		return nil, apperror.Internal("Failed to upload banner", err)
+		return "", apperror.Internal("Failed to upload image", err)
 	}
+	return url, nil
+}
 
-	created, err := s.repo.CreateSlider(ctx, domain.Slider{
-		FileName: file.Filename,
-		URL:      url,
-	})
+func (s *SettingsService) deleteR2ByURL(ctx context.Context, assetURL string) {
+	if assetURL == "" || s.r2 == nil {
+		return
+	}
+	parts := strings.SplitN(assetURL, "//", 2)
+	if len(parts) == 2 {
+		if slash := strings.Index(parts[1], "/"); slash >= 0 {
+			_ = s.r2.Delete(ctx, parts[1][slash+1:])
+		}
+	}
+}
+
+var allowedMediaSlots = map[string]bool{
+	"hero_slide":        true,
+	"category_card":     true,
+	"editorial_feature": true,
+	"banner":            true,
+}
+
+func normalizeMediaSlot(slot string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(slot))
+	if !allowedMediaSlots[s] {
+		return "", apperror.BadRequest("Invalid media slot; expected hero_slide, category_card, editorial_feature, or banner")
+	}
+	return s, nil
+}
+
+func (s *SettingsService) ListStorefrontMedia(ctx context.Context, slot string, activeOnly bool) ([]domain.StorefrontMedia, error) {
+	if err := s.requireRepo(); err != nil {
+		return nil, err
+	}
+	cleanSlot := strings.ToLower(strings.TrimSpace(slot))
+	if cleanSlot != "" && !allowedMediaSlots[cleanSlot] {
+		return nil, apperror.BadRequest("Invalid media slot filter")
+	}
+	list, err := s.repo.ListStorefrontMedia(ctx, cleanSlot, activeOnly)
 	if err != nil {
-		return nil, apperror.Internal("Failed to save banner", err)
+		return nil, apperror.Internal("Failed to load storefront media", err)
+	}
+	return list, nil
+}
+
+func (s *SettingsService) CreateStorefrontMedia(ctx context.Context, input domain.StorefrontMedia, file *httputil.UploadedFile) (*domain.StorefrontMedia, error) {
+	if err := s.requireRepo(); err != nil {
+		return nil, err
+	}
+	slot, err := normalizeMediaSlot(input.Slot)
+	if err != nil {
+		return nil, err
+	}
+	input.Slot = slot
+	if strings.TrimSpace(input.Title) == "" {
+		return nil, apperror.BadRequest("Title is required")
+	}
+	if file != nil {
+		if len(file.Data) > MaxStorefrontMediaBytes {
+			return nil, apperror.BadRequest("Media image must not exceed 200 KB")
+		}
+		uploadedURL, err := s.uploadImageToR2(ctx, "website/"+slot, file)
+		if err != nil {
+			return nil, err
+		}
+		input.ImageURL = uploadedURL
+		input.FileName = file.Filename
+	} else if strings.TrimSpace(input.ImageURL) == "" {
+		return nil, apperror.BadRequest("Image upload is required")
+	}
+	if strings.TrimSpace(input.AltText) == "" {
+		input.AltText = input.Title
+	}
+	created, err := s.repo.CreateStorefrontMedia(ctx, input)
+	if err != nil {
+		return nil, apperror.Internal("Failed to save storefront media", err)
 	}
 	return created, nil
 }
 
-func (s *SettingsService) DeleteBanner(ctx context.Context, ref string) error {
+func (s *SettingsService) UpdateStorefrontMedia(ctx context.Context, ref string, input domain.StorefrontMedia, hasIsActive bool, file *httputil.UploadedFile) (*domain.StorefrontMedia, error) {
+	if err := s.requireRepo(); err != nil {
+		return nil, err
+	}
+	existing, err := s.repo.FindStorefrontMediaByRef(ctx, ref)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, apperror.NotFound("Storefront media item not found")
+	}
+	if err != nil {
+		return nil, apperror.Internal("Failed to load storefront media item", err)
+	}
+
+	merged := *existing
+	if strings.TrimSpace(input.Slot) != "" {
+		slot, err := normalizeMediaSlot(input.Slot)
+		if err != nil {
+			return nil, err
+		}
+		merged.Slot = slot
+	}
+	if strings.TrimSpace(input.Title) != "" {
+		merged.Title = strings.TrimSpace(input.Title)
+	}
+	merged.Eyebrow = input.Eyebrow
+	merged.Subtitle = input.Subtitle
+	merged.CTALabel = input.CTALabel
+	merged.CTAHref = input.CTAHref
+	merged.SecondaryCTALabel = input.SecondaryCTALabel
+	merged.SecondaryCTAHref = input.SecondaryCTAHref
+	if strings.TrimSpace(input.AltText) != "" {
+		merged.AltText = strings.TrimSpace(input.AltText)
+	}
+	merged.SortOrder = input.SortOrder
+	if hasIsActive {
+		merged.IsActive = input.IsActive
+	}
+
+	var oldImageToDelete string
+	if file != nil {
+		if len(file.Data) > MaxStorefrontMediaBytes {
+			return nil, apperror.BadRequest("Media image must not exceed 200 KB")
+		}
+		uploadedURL, err := s.uploadImageToR2(ctx, "website/"+merged.Slot, file)
+		if err != nil {
+			return nil, err
+		}
+		if merged.ImageURL != "" && merged.ImageURL != uploadedURL {
+			oldImageToDelete = merged.ImageURL
+		}
+		merged.ImageURL = uploadedURL
+		merged.FileName = file.Filename
+	}
+
+	updated, err := s.repo.UpdateStorefrontMedia(ctx, ref, merged)
+	if err != nil {
+		return nil, apperror.Internal("Failed to update storefront media item", err)
+	}
+	if oldImageToDelete != "" {
+		s.deleteR2ByURL(ctx, oldImageToDelete)
+	}
+	return updated, nil
+}
+
+func (s *SettingsService) DeleteStorefrontMedia(ctx context.Context, ref string) error {
 	if err := s.requireRepo(); err != nil {
 		return err
 	}
-	slider, err := s.repo.FindSliderByRef(ctx, ref)
+	item, err := s.repo.FindStorefrontMediaByRef(ctx, ref)
 	if errors.Is(err, sql.ErrNoRows) {
-		return apperror.NotFound("Banner not found")
+		return apperror.NotFound("Storefront media item not found")
 	}
 	if err != nil {
-		return apperror.Internal("Failed to load banner", err)
+		return apperror.Internal("Failed to load storefront media item", err)
 	}
-	if err := s.repo.DeleteSlider(ctx, ref); err != nil {
-		return apperror.Internal("Failed to delete banner", err)
+	if err := s.repo.DeleteStorefrontMedia(ctx, ref); err != nil {
+		return apperror.Internal("Failed to delete storefront media item", err)
 	}
-	if slider.URL != "" && s.r2 != nil {
-		parts := strings.SplitN(slider.URL, "//", 2)
-		if len(parts) == 2 {
-			if slash := strings.Index(parts[1], "/"); slash >= 0 {
-				_ = s.r2.Delete(ctx, parts[1][slash+1:])
-			}
-		}
-	}
+	s.deleteR2ByURL(ctx, item.ImageURL)
 	return nil
 }
 

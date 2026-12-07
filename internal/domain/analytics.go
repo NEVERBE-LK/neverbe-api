@@ -323,11 +323,12 @@ type InventoryValuationReport struct {
 // ==================== AI Request / Response ====================
 
 type GenerateDescriptionInput struct {
-	Name     string   `json:"name"`
-	Category string   `json:"category"`
-	Brand    string   `json:"brand"`
-	Gender   []string `json:"gender"`
-	Tags     []string `json:"tags"`
+	Name      string   `json:"name"`
+	Category  string   `json:"category"`
+	Brand     string   `json:"brand"`
+	Gender    []string `json:"gender"`
+	Tags      []string `json:"tags"`
+	MaxLength int      `json:"maxLength,omitempty"`
 }
 
 type SuggestAttributesInput struct {

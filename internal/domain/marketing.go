@@ -105,14 +105,16 @@ type Promotion struct {
 
 // CartCheckItem represents a cart line passed into coupon validation or cart discount evaluation.
 type CartCheckItem struct {
-	ItemID    string  `json:"itemId"`
-	ProductID string  `json:"productId"`
-	VariantID string  `json:"variantId"`
-	Quantity  int     `json:"quantity"`
-	Price     float64 `json:"price"`
-	Discount  float64 `json:"discount"`
-	Category  string  `json:"category"`
-	Brand     string  `json:"brand"`
+	ItemID      string  `json:"itemId"`
+	ProductID   string  `json:"productId"`
+	VariantID   string  `json:"variantId"`
+	Quantity    int     `json:"quantity"`
+	Price       float64 `json:"price"`
+	Discount    float64 `json:"discount"`
+	Category    string  `json:"category"`
+	Brand       string  `json:"brand"`
+	IsComboItem bool    `json:"isComboItem,omitempty"`
+	ComboID     string  `json:"comboId,omitempty"`
 }
 
 // CouponConditionFeedback reports eligibility checklist items for a validated coupon.
@@ -129,6 +131,7 @@ type CouponValidationResult struct {
 	Valid             bool                      `json:"valid"`
 	Discount          float64                   `json:"discount"`
 	Message           string                    `json:"message,omitempty"`
+	Restricted        bool                      `json:"restricted,omitempty"`
 	Coupon            *Coupon                   `json:"coupon,omitempty"`
 	ConditionFeedback []CouponConditionFeedback `json:"conditionFeedback,omitempty"`
 }

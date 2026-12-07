@@ -475,9 +475,10 @@ func registerERPRoutes(
 
 			ecomWeb := settingsGroup.Group("/ecom-web")
 			{
-				ecomWeb.GET("/banners", middleware.RequirePermission(db, "view_website"), settings.ListBanners)
-				ecomWeb.POST("/banners", middleware.RequirePermission(db, "update_website"), settings.AddBanner)
-				ecomWeb.DELETE("/banners/:bannerId", middleware.RequirePermission(db, "update_website"), settings.DeleteBanner)
+				ecomWeb.GET("/media", middleware.RequirePermission(db, "view_website"), settings.ListStorefrontMedia)
+				ecomWeb.POST("/media", middleware.RequirePermission(db, "update_website"), settings.CreateStorefrontMedia)
+				ecomWeb.PUT("/media/:mediaId", middleware.RequirePermission(db, "update_website"), settings.UpdateStorefrontMedia)
+				ecomWeb.DELETE("/media/:mediaId", middleware.RequirePermission(db, "update_website"), settings.DeleteStorefrontMedia)
 				ecomWeb.GET("/navigation", middleware.RequirePermission(db, "view_website"), settings.GetNavigation)
 				ecomWeb.POST("/navigation", middleware.RequirePermission(db, "update_website"), settings.SaveNavigation)
 				ecomWeb.GET("/promotions", middleware.RequirePermission(db, "view_promotions"), mkt.ListEcomPromotions)
@@ -624,7 +625,7 @@ func registerWebRoutes(
 		webGroup.POST("/customers/addresses", checkout.CustomerAddressesPost)
 		webGroup.GET("/customers/autofill", checkout.CustomerAutofill)
 
-		webGroup.GET("/sliders", webSettings.ListSliders)
+		webGroup.GET("/storefront-media", webSettings.ListStorefrontMedia)
 		webGroup.GET("/config/navigation", webSettings.GetNavigation)
 		webGroup.GET("/settings", webSettings.GetSettings)
 		webGroup.POST("/shipping/calculate", webSettings.CalculateShipping)

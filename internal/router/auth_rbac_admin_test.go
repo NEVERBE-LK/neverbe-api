@@ -175,7 +175,7 @@ func TestERPAdminUsersRolesSpammersAndSettings(t *testing.T) {
 		"/api/v1/erp/spammers?page=1&size=10",
 		"/api/v1/erp/settings/erp",
 		"/api/v1/erp/settings/tax",
-		"/api/v1/erp/settings/ecom-web/banners",
+		"/api/v1/erp/settings/ecom-web/media",
 		"/api/v1/erp/settings/ecom-web/navigation",
 		"/api/v1/erp/notifications",
 	} {

@@ -3,6 +3,7 @@ package router_test
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"server/internal/auth"
@@ -107,6 +108,84 @@ func TestMarketingCombosCouponsAndPromotions(t *testing.T) {
 
 	if delW := env.doReq(http.MethodDelete, "/api/v1/erp/master/coupons/"+couponID, env.AdminToken, nil, ""); delW.Code != http.StatusOK {
 		t.Fatalf("DeleteCoupon failed: %d (%s)", delW.Code, delW.Body.String())
+	}
+}
+
+func TestERPPromotionsFiltersAndDescriptionLimit(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Reject descriptions over 200 chars.
+	tooLong := env.authedMultipartData(http.MethodPost, "/api/v1/erp/master/promotions", map[string]any{
+		"name":        "Oversize Promo",
+		"description": strings.Repeat("a", 201),
+		"type":        "FIXED",
+		"isActive":    true,
+	})
+	if tooLong.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversize description, got %d (%s)", tooLong.Code, tooLong.Body.String())
+	}
+
+	pCreate := env.authedMultipartData(http.MethodPost, "/api/v1/erp/master/promotions", map[string]any{
+		"name":        "ERP Filter Test Promo " + auth.NewRef("", 4, true),
+		"description": "Save Rs. 500 on selected sneakers.",
+		"type":        "FIXED",
+		"isActive":    true,
+	})
+	if pCreate.Code != http.StatusCreated {
+		t.Fatalf("CreatePromotion failed: %d (%s)", pCreate.Code, pCreate.Body.String())
+	}
+	var created map[string]any
+	_ = json.Unmarshal(pCreate.Body.Bytes(), &created)
+	promoID, _ := created["id"].(string)
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref = ?`, promoID)
+	})
+
+	for _, ep := range []string{
+		"/api/v1/erp/master/promotions?page=1&size=20&type=all&status=all",
+		"/api/v1/erp/master/promotions?page=1&size=20&type=FIXED&status=true",
+	} {
+		w := env.authedGet(ep)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d (%s)", ep, w.Code, w.Body.String())
+		}
+		var listResp struct {
+			DataList []struct {
+				ID string `json:"id"`
+			} `json:"dataList"`
+			RowCount int `json:"rowCount"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &listResp)
+		if listResp.RowCount < 1 || len(listResp.DataList) < 1 {
+			t.Fatalf("expected promotions for %s, got %s", ep, w.Body.String())
+		}
+		found := false
+		for _, item := range listResp.DataList {
+			if item.ID == promoID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("created promotion %s missing from %s: %s", promoID, ep, w.Body.String())
+		}
+	}
+
+	// Inactive status filter excludes the active promotion
+	wInactive := env.authedGet("/api/v1/erp/master/promotions?page=1&size=20&status=false")
+	if wInactive.Code != http.StatusOK {
+		t.Fatalf("GET status=false failed: %d (%s)", wInactive.Code, wInactive.Body.String())
+	}
+	var inactiveResp struct {
+		DataList []struct {
+			ID string `json:"id"`
+		} `json:"dataList"`
+	}
+	_ = json.Unmarshal(wInactive.Body.Bytes(), &inactiveResp)
+	for _, item := range inactiveResp.DataList {
+		if item.ID == promoID {
+			t.Fatalf("active promotion %s should not appear under status=false", promoID)
+		}
 	}
 }
 

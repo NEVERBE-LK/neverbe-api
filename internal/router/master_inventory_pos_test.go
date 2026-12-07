@@ -371,3 +371,68 @@ func TestPOSCartOrdersExchangesAndPettyCash(t *testing.T) {
 		t.Fatalf("expected 400 when phone is omitted on ebill, got %d (%s)", ebW.Code, ebW.Body.String())
 	}
 }
+
+func TestMixedNegativeAndPositiveSizeStockIsInStock(t *testing.T) {
+	env := newTestEnv(t)
+
+	stockRef, prodRef, stockID, prodID, invRef := env.seedStockAndProduct(1, 2000, 5000)
+
+	// Add size 41 on the same variant with negative stock (-2) while size 40/42 stays positive (+1)
+	negRef := "inv-neg-" + strings.ToLower(auth.NewRef("", 6, true))
+	if _, err := env.DB.Exec(
+		`INSERT INTO stock_inventory (ref, product_id, variant_ref, size, stock_id, quantity) VALUES (?, ?, 'v1', '41', ?, -2)`,
+		negRef, prodID, stockID,
+	); err != nil {
+		t.Fatalf("insert negative stock row: %v", err)
+	}
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM stock_inventory WHERE ref = ?`, negRef)
+	})
+	if _, err := env.DB.Exec(`UPDATE product_variants SET sizes = '["41","42"]' WHERE product_id = ? AND ref = 'v1'`, prodID); err != nil {
+		t.Fatalf("update variant sizes: %v", err)
+	}
+
+	// Trigger RecalculateProductStockTx via inventory update on the positive row
+	putW := env.authedMultipartData(http.MethodPut, "/api/v1/erp/inventory/"+invRef, map[string]any{"quantity": 1})
+	if putW.Code != http.StatusOK {
+		t.Fatalf("PUT inventory failed: %d (%s)", putW.Code, putW.Body.String())
+	}
+
+	var inStock bool
+	var totalStock int
+	if err := env.DB.QueryRow(`SELECT in_stock, total_stock FROM products WHERE id = ?`, prodID).Scan(&inStock, &totalStock); err != nil {
+		t.Fatalf("query product stock: %v", err)
+	}
+	if !inStock || totalStock != 1 {
+		t.Fatalf("expected inStock=true and totalStock=1 despite negative size -2, got inStock=%v totalStock=%d", inStock, totalStock)
+	}
+
+	// Confirm web product endpoint reflects inStock=true and totalStock=1 (if onlineStock matches seeded stockRef or via DB)
+	catRepo := repository.NewCatalogRepository(env.DB)
+	if onlineRef := catRepo.GetOnlineStockRef(context.Background()); onlineRef == stockRef {
+		batchW := env.doReq(http.MethodGet, "/api/v1/web/inventory/batch?productId="+prodRef+"&variantId=v1&sizes=41,42", "", nil, "")
+		if batchW.Code != http.StatusOK {
+			t.Fatalf("GET web batch stock failed: %d (%s)", batchW.Code, batchW.Body.String())
+		}
+		var batchResp struct {
+			Stock map[string]int `json:"stock"`
+		}
+		_ = json.Unmarshal(batchW.Body.Bytes(), &batchResp)
+		if batchResp.Stock["41"] != 0 || batchResp.Stock["42"] != 1 {
+			t.Fatalf("expected clamped web batch stock {41:0, 42:1}, got %+v", batchResp.Stock)
+		}
+	}
+
+	webProdW := env.doReq(http.MethodGet, "/api/v1/web/products/"+prodRef, "", nil, "")
+	if webProdW.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/web/products/%s failed: %d (%s)", prodRef, webProdW.Code, webProdW.Body.String())
+	}
+	var prodResp struct {
+		InStock    bool `json:"inStock"`
+		TotalStock int  `json:"totalStock"`
+	}
+	_ = json.Unmarshal(webProdW.Body.Bytes(), &prodResp)
+	if !prodResp.InStock || prodResp.TotalStock != 1 {
+		t.Fatalf("expected web product inStock=true totalStock=1, got %+v", prodResp)
+	}
+}

@@ -40,7 +40,7 @@ const (
 	RefPrefixSupplierInvoice = "SI"
 	RefPrefixPaymentRecord   = "PAY"
 	RefPrefixReview          = "REV"
-	RefPrefixSlider          = "SLD"
+	RefPrefixStorefrontMedia = "MED"
 	RefPrefixShippingRule    = "SHP"
 	RefPrefixSpammer         = "SPM"
 	RefPrefixNotification    = "NTF"

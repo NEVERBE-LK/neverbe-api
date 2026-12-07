@@ -10,7 +10,7 @@ import (
 	"server/internal/service"
 )
 
-// ERPSettingsHandler exposes ERP Settings, Tax, Website Banners/Navigation, and Shipping Rules endpoints.
+// ERPSettingsHandler exposes ERP Settings, Tax, Storefront Media/Navigation, and Shipping Rules endpoints.
 type ERPSettingsHandler struct {
 	svc *service.SettingsService
 }
@@ -65,8 +65,44 @@ func (h *ERPSettingsHandler) UpdateTaxSettings(c *gin.Context) {
 	response.JSON(c, http.StatusOK, res)
 }
 
-func (h *ERPSettingsHandler) ListBanners(c *gin.Context) {
-	list, err := h.svc.ListBanners(c.Request.Context())
+type storefrontMediaPayload struct {
+	Slot              string `json:"slot"`
+	Eyebrow           string `json:"eyebrow"`
+	Title             string `json:"title"`
+	Subtitle          string `json:"subtitle"`
+	CTALabel          string `json:"ctaLabel"`
+	CTAHref           string `json:"ctaHref"`
+	SecondaryCTALabel string `json:"secondaryCtaLabel"`
+	SecondaryCTAHref  string `json:"secondaryCtaHref"`
+	AltText           string `json:"altText"`
+	ImageURL          string `json:"imageUrl"`
+	SortOrder         int    `json:"order"`
+	IsActive          *bool  `json:"isActive"`
+}
+
+func (p storefrontMediaPayload) toDomain(defaultActive bool) domain.StorefrontMedia {
+	isActive := defaultActive
+	if p.IsActive != nil {
+		isActive = *p.IsActive
+	}
+	return domain.StorefrontMedia{
+		Slot:              p.Slot,
+		Eyebrow:           p.Eyebrow,
+		Title:             p.Title,
+		Subtitle:          p.Subtitle,
+		CTALabel:          p.CTALabel,
+		CTAHref:           p.CTAHref,
+		SecondaryCTALabel: p.SecondaryCTALabel,
+		SecondaryCTAHref:  p.SecondaryCTAHref,
+		AltText:           p.AltText,
+		ImageURL:          p.ImageURL,
+		SortOrder:         p.SortOrder,
+		IsActive:          isActive,
+	}
+}
+
+func (h *ERPSettingsHandler) ListStorefrontMedia(c *gin.Context) {
+	list, err := h.svc.ListStorefrontMedia(c.Request.Context(), c.Query("slot"), false)
 	if err != nil {
 		response.HandleError(c, err)
 		return
@@ -74,17 +110,37 @@ func (h *ERPSettingsHandler) ListBanners(c *gin.Context) {
 	response.JSON(c, http.StatusOK, list)
 }
 
-func (h *ERPSettingsHandler) AddBanner(c *gin.Context) {
-	var body struct {
-		Path string `json:"path"`
+func (h *ERPSettingsHandler) CreateStorefrontMedia(c *gin.Context) {
+	var body storefrontMediaPayload
+	if err := httputil.BindPayload(c, &body); err != nil {
+		response.HandleError(c, err)
+		return
 	}
-	_ = httputil.BindPayload(c, &body)
-	bannerFile, err := httputil.ReadUpload(c, "banner", 15<<20)
+	file, err := httputil.ReadUpload(c, "image", service.MaxStorefrontMediaBytes)
 	if err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	res, err := h.svc.AddBanner(c.Request.Context(), body.Path, bannerFile)
+	res, err := h.svc.CreateStorefrontMedia(c.Request.Context(), body.toDomain(true), file)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusCreated, res)
+}
+
+func (h *ERPSettingsHandler) UpdateStorefrontMedia(c *gin.Context) {
+	var body storefrontMediaPayload
+	if err := httputil.BindPayload(c, &body); err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	file, err := httputil.ReadUpload(c, "image", service.MaxStorefrontMediaBytes)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	res, err := h.svc.UpdateStorefrontMedia(c.Request.Context(), c.Param("mediaId"), body.toDomain(false), body.IsActive != nil, file)
 	if err != nil {
 		response.HandleError(c, err)
 		return
@@ -92,12 +148,12 @@ func (h *ERPSettingsHandler) AddBanner(c *gin.Context) {
 	response.JSON(c, http.StatusOK, res)
 }
 
-func (h *ERPSettingsHandler) DeleteBanner(c *gin.Context) {
-	if err := h.svc.DeleteBanner(c.Request.Context(), c.Param("bannerId")); err != nil {
+func (h *ERPSettingsHandler) DeleteStorefrontMedia(c *gin.Context) {
+	if err := h.svc.DeleteStorefrontMedia(c.Request.Context(), c.Param("mediaId")); err != nil {
 		response.HandleError(c, err)
 		return
 	}
-	response.JSON(c, http.StatusOK, gin.H{"id": c.Param("bannerId")})
+	response.JSON(c, http.StatusOK, gin.H{"id": c.Param("mediaId")})
 }
 
 func (h *ERPSettingsHandler) GetNavigation(c *gin.Context) {

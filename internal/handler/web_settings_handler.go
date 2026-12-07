@@ -9,7 +9,7 @@ import (
 	"server/internal/service"
 )
 
-// WebSettingsHandler exposes public storefront sliders, navigation, settings, and shipping calculation.
+// WebSettingsHandler exposes public storefront media, navigation, settings, and shipping calculation.
 type WebSettingsHandler struct {
 	svc *service.SettingsService
 }
@@ -19,8 +19,8 @@ func NewWebSettingsHandler(svc *service.SettingsService) *WebSettingsHandler {
 	return &WebSettingsHandler{svc: svc}
 }
 
-func (h *WebSettingsHandler) ListSliders(c *gin.Context) {
-	list, err := h.svc.ListBanners(c.Request.Context())
+func (h *WebSettingsHandler) ListStorefrontMedia(c *gin.Context) {
+	list, err := h.svc.ListStorefrontMedia(c.Request.Context(), c.Query("slot"), true)
 	if err != nil {
 		response.HandleError(c, err)
 		return
