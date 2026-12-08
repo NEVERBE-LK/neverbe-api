@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -592,8 +593,10 @@ func firstNonEmptyRepo(values ...string) string {
 
 func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKey, couponRef, userID, email, phone string) (int, error) {
 	uid := strings.TrimSpace(userID)
-	targetEmail := strings.ToLower(strings.TrimSpace(email))
-	targetPhone := normalizeLast9Digits(phone)
+	targetEmail := auth.CanonicalEmail(email)
+	targetPhone := auth.NormalizePhoneLast9(phone)
+	emailHash := auth.OrderBlindIndex("email", targetEmail, encryptionKey)
+	phoneHash := auth.OrderBlindIndex("phone", targetPhone, encryptionKey)
 
 	seenOrders := make(map[string]struct{})
 
@@ -602,7 +605,10 @@ func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKe
 	if isTrackableUserRef(uid) {
 		identCandidates = append(identCandidates, uid)
 	}
-	if targetEmail != "" {
+	if rawEmail := strings.ToLower(strings.TrimSpace(email)); rawEmail != "" {
+		identCandidates = append(identCandidates, rawEmail)
+	}
+	if targetEmail != "" && targetEmail != strings.ToLower(strings.TrimSpace(email)) {
 		identCandidates = append(identCandidates, targetEmail)
 	}
 	if rawPhone := strings.TrimSpace(phone); rawPhone != "" && !strings.EqualFold(rawPhone, "guest") {
@@ -631,12 +637,14 @@ func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKe
 		_ = rows.Close()
 	}
 
-	// 2. Scan active orders that actually redeemed this coupon and match by user_ref, encrypted email, or encrypted phone
-	// so incognito/localStorage clears or rotating guest IDs cannot bypass per_user_limit.
+	// 2. Check active orders that redeemed this coupon using blind-index digests when present,
+	// falling back to AES decryption only on unbackfilled rows where hash columns are still NULL.
 	if isTrackableUserRef(uid) || targetEmail != "" || targetPhone != "" {
 		rows, err := db.QueryContext(
 			ctx,
-			`SELECT ref, COALESCE(user_ref,''), COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,'')
+			`SELECT ref, COALESCE(user_ref,''),
+			        COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,''),
+			        customer_email_hash, customer_phone_hash, shipping_phone_hash
 			 FROM orders
 			 WHERE applied_coupon_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded')`,
 			couponRef,
@@ -647,21 +655,32 @@ func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKe
 		defer rows.Close()
 		for rows.Next() {
 			var ordRef, ordUserRef, rawEmail, rawPhone, rawShipPhone string
-			if rows.Scan(&ordRef, &ordUserRef, &rawEmail, &rawPhone, &rawShipPhone) != nil {
+			var rowEmailHash, rowPhoneHash, rowShipPhoneHash sql.NullString
+			if rows.Scan(&ordRef, &ordUserRef, &rawEmail, &rawPhone, &rawShipPhone, &rowEmailHash, &rowPhoneHash, &rowShipPhoneHash) != nil {
 				continue
 			}
 			matched := false
 			if isTrackableUserRef(uid) && isTrackableUserRef(ordUserRef) && strings.EqualFold(strings.TrimSpace(ordUserRef), uid) {
 				matched = true
 			}
-			if !matched && targetEmail != "" && strings.EqualFold(strings.TrimSpace(auth.DecryptOrderText(rawEmail, encryptionKey, ordRef)), targetEmail) {
-				matched = true
+			if !matched && targetEmail != "" {
+				if rowEmailHash.Valid && emailHash != "" {
+					matched = rowEmailHash.String == emailHash
+				} else if !rowEmailHash.Valid {
+					matched = auth.CanonicalEmail(auth.DecryptOrderText(rawEmail, encryptionKey, ordRef)) == targetEmail
+				}
 			}
 			if !matched && targetPhone != "" {
-				decPhone := normalizeLast9Digits(auth.DecryptOrderText(rawPhone, encryptionKey, ordRef))
-				decShipPhone := normalizeLast9Digits(auth.DecryptOrderText(rawShipPhone, encryptionKey, ordRef))
-				if decPhone == targetPhone || decShipPhone == targetPhone {
+				if rowPhoneHash.Valid && phoneHash != "" && rowPhoneHash.String == phoneHash {
 					matched = true
+				} else if rowShipPhoneHash.Valid && phoneHash != "" && rowShipPhoneHash.String == phoneHash {
+					matched = true
+				} else if !rowPhoneHash.Valid || !rowShipPhoneHash.Valid {
+					decPhone := auth.NormalizePhoneLast9(auth.DecryptOrderText(rawPhone, encryptionKey, ordRef))
+					decShipPhone := auth.NormalizePhoneLast9(auth.DecryptOrderText(rawShipPhone, encryptionKey, ordRef))
+					if decPhone == targetPhone || decShipPhone == targetPhone {
+						matched = true
+					}
 				}
 			}
 			if matched && ordRef != "" {
@@ -680,46 +699,95 @@ func (r *MarketingRepository) HasPriorOrder(ctx context.Context, userID, email, 
 func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, email, phone string) (bool, error) {
 	uid := strings.TrimSpace(userID)
 	if isTrackableUserRef(uid) {
-		var count int
-		if err := db.QueryRowContext(
+		var exists int
+		err := db.QueryRowContext(
 			ctx,
-			`SELECT COUNT(*) FROM orders WHERE user_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded')`,
+			`SELECT 1 FROM orders WHERE user_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
 			uid,
-		).Scan(&count); err == nil && count > 0 {
+		).Scan(&exists)
+		if err == nil {
 			return true, nil
 		}
-	}
-	targetEmail := strings.ToLower(strings.TrimSpace(email))
-	targetPhone := normalizeLast9Digits(phone)
-	if targetEmail != "" || targetPhone != "" {
-		rows, err := db.QueryContext(
-			ctx,
-			`SELECT ref, COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,'')
-			 FROM orders
-			 WHERE LOWER(status) NOT IN ('cancelled','refunded')`,
-		)
-		if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
 			return false, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var ordRef, rawEmail, rawPhone, rawShipPhone string
-			if rows.Scan(&ordRef, &rawEmail, &rawPhone, &rawShipPhone) != nil {
-				continue
-			}
-			if targetEmail != "" && strings.EqualFold(strings.TrimSpace(auth.DecryptOrderText(rawEmail, encryptionKey, ordRef)), targetEmail) {
+	}
+
+	targetEmail := auth.CanonicalEmail(email)
+	targetPhone := auth.NormalizePhoneLast9(phone)
+	if targetEmail == "" && targetPhone == "" {
+		return false, nil
+	}
+
+	// 1. O(1) indexed HMAC-SHA256 blind-index lookups.
+	if emailHash := auth.OrderBlindIndex("email", targetEmail, encryptionKey); emailHash != "" {
+		var exists int
+		err := db.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM orders WHERE customer_email_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
+			emailHash,
+		).Scan(&exists)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	if phoneHash := auth.OrderBlindIndex("phone", targetPhone, encryptionKey); phoneHash != "" {
+		for _, q := range []string{
+			`SELECT 1 FROM orders WHERE customer_phone_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
+			`SELECT 1 FROM orders WHERE shipping_phone_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
+		} {
+			var exists int
+			err := db.QueryRowContext(ctx, q, phoneHash).Scan(&exists)
+			if err == nil {
 				return true, nil
 			}
-			if targetPhone != "" {
-				decPhone := normalizeLast9Digits(auth.DecryptOrderText(rawPhone, encryptionKey, ordRef))
-				decShipPhone := normalizeLast9Digits(auth.DecryptOrderText(rawShipPhone, encryptionKey, ordRef))
-				if decPhone == targetPhone || decShipPhone == targetPhone {
-					return true, nil
-				}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return false, err
 			}
 		}
 	}
-	return false, nil
+
+	// 2. Bounded fallback strictly for legacy/unbackfilled rows where hash columns remain NULL
+	// (each UNION ALL branch hits a single-column index on NULL -> 0 rows after backfill).
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT DISTINCT id, ref, COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,'')
+		 FROM (
+		     SELECT id, ref, customer_email, customer_phone, shipping_phone
+		     FROM orders WHERE customer_email_hash IS NULL AND LOWER(status) NOT IN ('cancelled','refunded')
+		     UNION ALL
+		     SELECT id, ref, customer_email, customer_phone, shipping_phone
+		     FROM orders WHERE customer_phone_hash IS NULL AND LOWER(status) NOT IN ('cancelled','refunded')
+		     UNION ALL
+		     SELECT id, ref, customer_email, customer_phone, shipping_phone
+		     FROM orders WHERE shipping_phone_hash IS NULL AND LOWER(status) NOT IN ('cancelled','refunded')
+		 ) unhashed`,
+	)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var oid uint64
+		var ordRef, rawEmail, rawPhone, rawShipPhone string
+		if rows.Scan(&oid, &ordRef, &rawEmail, &rawPhone, &rawShipPhone) != nil {
+			continue
+		}
+		if targetEmail != "" && auth.CanonicalEmail(auth.DecryptOrderText(rawEmail, encryptionKey, ordRef)) == targetEmail {
+			return true, nil
+		}
+		if targetPhone != "" {
+			decPhone := auth.NormalizePhoneLast9(auth.DecryptOrderText(rawPhone, encryptionKey, ordRef))
+			decShipPhone := auth.NormalizePhoneLast9(auth.DecryptOrderText(rawShipPhone, encryptionKey, ordRef))
+			if decPhone == targetPhone || decShipPhone == targetPhone {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
 }
 
 // ==================== Promotions ====================
@@ -935,18 +1003,4 @@ func (r *MarketingRepository) SoftDeletePromotion(ctx context.Context, ref strin
 		return sql.ErrNoRows
 	}
 	return nil
-}
-
-func normalizeLast9Digits(phone string) string {
-	var b strings.Builder
-	for _, r := range phone {
-		if r >= '0' && r <= '9' {
-			b.WriteRune(r)
-		}
-	}
-	d := b.String()
-	if len(d) > 9 {
-		return d[len(d)-9:]
-	}
-	return d
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -30,5 +31,69 @@ func TestLoadTestingAllowedOriginsDefault(t *testing.T) {
 	cfg := Load()
 	if !slices.Equal(cfg.AllowedOrigins, []string{"*"}) {
 		t.Fatalf("expected wildcard in non-production, got %v", cfg.AllowedOrigins)
+	}
+}
+
+func TestValidateProductionSecretsFailFast(t *testing.T) {
+	validJWT := strings.Repeat("a", MinProductionSecretLength)
+	validEnc := strings.Repeat("b", MinProductionSecretLength)
+	validDSN := "user:pass@tcp(127.0.0.1:3306)/neverbe"
+
+	cases := []struct {
+		name      string
+		cfg       Config
+		wantError bool
+		wantSub   string
+	}{
+		{
+			name:      "non-production allows empty secrets",
+			cfg:       Config{Env: "testing"},
+			wantError: false,
+		},
+		{
+			name:      "production rejects missing secrets and dsn",
+			cfg:       Config{Env: "production"},
+			wantError: true,
+			wantSub:   "JWT_SECRET",
+		},
+		{
+			name:      "production rejects short jwt secret",
+			cfg:       Config{Env: "production", MySQLDSN: validDSN, JWTSecret: "too-short", EncryptionKey: validEnc},
+			wantError: true,
+			wantSub:   "JWT_SECRET must be at least",
+		},
+		{
+			name:      "production rejects placeholder jwt secret",
+			cfg:       Config{Env: "production", MySQLDSN: validDSN, JWTSecret: "CHANGE_THIS_JWT_SECRET_IN_PRODUCTION", EncryptionKey: validEnc},
+			wantError: true,
+			wantSub:   "placeholder",
+		},
+		{
+			name:      "production rejects missing or short encryption key",
+			cfg:       Config{Env: "production", MySQLDSN: validDSN, JWTSecret: validJWT, EncryptionKey: "short-enc"},
+			wantError: true,
+			wantSub:   "ENCRYPTION_KEY must be at least",
+		},
+		{
+			name:      "production accepts strong secrets and dsn",
+			cfg:       Config{Env: "production", MySQLDSN: validDSN, JWTSecret: validJWT, EncryptionKey: validEnc},
+			wantError: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
+				}
+			} else if err != nil {
+				t.Fatalf("expected nil error, got %v", err)
+			}
+		})
 	}
 }

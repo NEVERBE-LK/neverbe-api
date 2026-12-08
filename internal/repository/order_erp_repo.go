@@ -304,12 +304,16 @@ func (r *OrderRepository) UpdateOrderTx(ctx context.Context, existing *domain.Or
 			}
 		}
 
-		// 2. Re-encrypt customer fields if customer is present
+		// 2. Re-encrypt customer fields & blind hashes if customer is present
 		var cRef, cName, cEmail, cPhone, cAddr, cCity, cZip any
 		var sName, sPhone, sAddr, sCity, sZip any
+		var rawEmail, rawPhone, rawShipPhone string
 		if merged.Customer != nil {
 			cRef = emptyToNull(merged.Customer.ID)
 			cName = emptyToNull(merged.Customer.Name)
+			rawEmail = merged.Customer.Email
+			rawPhone = merged.Customer.Phone
+			rawShipPhone = merged.Customer.ShippingPhone
 			cEmail = emptyToNull(auth.EncryptOrderText(merged.Customer.Email, r.encryptionKey, existing.OrderID))
 			cPhone = emptyToNull(auth.EncryptOrderText(merged.Customer.Phone, r.encryptionKey, existing.OrderID))
 			cAddr = emptyToNull(auth.EncryptOrderText(merged.Customer.Address, r.encryptionKey, existing.OrderID))
@@ -321,6 +325,7 @@ func (r *OrderRepository) UpdateOrderTx(ctx context.Context, existing *domain.Or
 			sCity = emptyToNull(merged.Customer.ShippingCity)
 			sZip = emptyToNull(merged.Customer.ShippingZip)
 		}
+		cEmailHash, cPhoneHash, sPhoneHash := orderContactBlindHashes(r.encryptionKey, rawEmail, rawPhone, rawShipPhone)
 
 		var restockedAt any
 		if merged.Restocked && !existing.Restocked {
@@ -337,15 +342,16 @@ func (r *OrderRepository) UpdateOrderTx(ctx context.Context, existing *domain.Or
 			    restocked = ?, restocked_at = ?, return_reason = ?, return_notes = ?,
 			    delivery_fee_prepaid = ?, delivery_fee_txn_id = ?,
 			    customer_ref = ?, customer_name = ?, customer_email = ?, customer_phone = ?,
+			    customer_email_hash = ?, customer_phone_hash = ?,
 			    customer_address = ?, customer_city = ?, customer_zip = ?,
-			    shipping_name = ?, shipping_phone = ?, shipping_address = ?, shipping_city = ?, shipping_zip = ?,
+			    shipping_name = ?, shipping_phone = ?, shipping_phone_hash = ?, shipping_address = ?, shipping_city = ?, shipping_zip = ?,
 			    updated_at = ?
 			 WHERE id = ?`,
 			merged.PaymentStatus, merged.Status, merged.Total, merged.Discount, merged.ShippingFee,
 			merged.TransactionFeeCharge, merged.Fee, emptyToNull(merged.TrackingNumber), emptyToNull(merged.Courier), parseNullableTime(merged.EstimatedDelivery),
 			boolToTinyInt(merged.Restocked), restockedAt, emptyToNull(merged.ReturnReason), emptyToNull(merged.ReturnNotes),
 			boolToTinyInt(merged.DeliveryFeePrepaid), emptyToNull(merged.DeliveryFeeTxnID),
-			cRef, cName, cEmail, cPhone, cAddr, cCity, cZip, sName, sPhone, sAddr, sCity, sZip,
+			cRef, cName, cEmail, cPhone, cEmailHash, cPhoneHash, cAddr, cCity, cZip, sName, sPhone, sPhoneHash, sAddr, sCity, sZip,
 			now, internalID,
 		); err != nil {
 			return err
@@ -393,27 +399,6 @@ func (r *OrderRepository) UpdateOrderTx(ctx context.Context, existing *domain.Or
 		}
 		return nil
 	})
-}
-
-// canonicalEmail normalizes email addresses (collapses +tag aliases and dots in Gmail local parts).
-func canonicalEmail(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
-		return ""
-	}
-	parts := strings.SplitN(s, "@", 2)
-	if len(parts) != 2 {
-		return s
-	}
-	local, dom := parts[0], parts[1]
-	if plusIdx := strings.IndexByte(local, '+'); plusIdx >= 0 {
-		local = local[:plusIdx]
-	}
-	if dom == "gmail.com" || dom == "googlemail.com" {
-		local = strings.ReplaceAll(local, ".", "")
-		dom = "gmail.com"
-	}
-	return local + "@" + dom
 }
 
 func normalizeAddressTokens(raw string) []string {
@@ -478,8 +463,8 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 	isBlacklisted := false
 	blacklistReason := ""
 
-	targetPhone := normalizeLast9Digits(phone)
-	targetEmail := canonicalEmail(email)
+	targetPhone := auth.NormalizePhoneLast9(phone)
+	targetEmail := auth.CanonicalEmail(email)
 	targetName := strings.ToLower(strings.TrimSpace(name))
 	targetAddr := strings.ToLower(strings.TrimSpace(address))
 
@@ -499,14 +484,14 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 			if spRows.Scan(&spPhone, &spEmail, &spName, &spAddr, &reason) != nil {
 				continue
 			}
-			if targetPhone != "" && normalizeLast9Digits(spPhone) == targetPhone {
+			if targetPhone != "" && auth.NormalizePhoneLast9(spPhone) == targetPhone {
 				isBlacklisted = true
 				matched["phoneMatch"] = true
 				if blacklistReason == "" {
 					blacklistReason = reason
 				}
 			}
-			if targetEmail != "" && canonicalEmail(spEmail) == targetEmail {
+			if targetEmail != "" && auth.CanonicalEmail(spEmail) == targetEmail {
 				isBlacklisted = true
 				matched["emailMatch"] = true
 				if blacklistReason == "" {
@@ -550,9 +535,9 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 			if ordRows.Scan(&ordRef, &status, &retReason, &cPhone, &sPhone, &cEmail, &cName, &cAddr, &sAddr, &createdAt) != nil {
 				continue
 			}
-			decPhone := normalizeLast9Digits(auth.DecryptOrderText(cPhone, r.encryptionKey, ordRef))
-			decShipPhone := normalizeLast9Digits(auth.DecryptOrderText(sPhone, r.encryptionKey, ordRef))
-			decEmail := canonicalEmail(auth.DecryptOrderText(cEmail, r.encryptionKey, ordRef))
+			decPhone := auth.NormalizePhoneLast9(auth.DecryptOrderText(cPhone, r.encryptionKey, ordRef))
+			decShipPhone := auth.NormalizePhoneLast9(auth.DecryptOrderText(sPhone, r.encryptionKey, ordRef))
+			decEmail := auth.CanonicalEmail(auth.DecryptOrderText(cEmail, r.encryptionKey, ordRef))
 			decName := strings.ToLower(strings.TrimSpace(auth.DecryptOrderText(cName, r.encryptionKey, ordRef)))
 			decAddr := strings.ToLower(strings.TrimSpace(auth.DecryptOrderText(cAddr, r.encryptionKey, ordRef)))
 			decShipAddr := strings.ToLower(strings.TrimSpace(auth.DecryptOrderText(sAddr, r.encryptionKey, ordRef)))

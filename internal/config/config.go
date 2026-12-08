@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -9,6 +11,9 @@ import (
 
 // Version is the semantic application version (overridden at build time via -ldflags).
 var Version = "1.0.0"
+
+// MinProductionSecretLength is the minimum accepted character length for production cryptographic secrets.
+const MinProductionSecretLength = 32
 
 // Config holds runtime configuration loaded from environment variables.
 type Config struct {
@@ -146,6 +151,41 @@ func firstNonEmptyEnv(primary, secondary, fallback string) string {
 
 func (c Config) IsProduction() bool {
 	return strings.EqualFold(c.Env, "production")
+}
+
+// Validate enforces fail-fast configuration checks before booting the server in production.
+func (c Config) Validate() error {
+	if !c.IsProduction() {
+		return nil
+	}
+	var errs []error
+	if strings.TrimSpace(c.MySQLDSN) == "" {
+		errs = append(errs, errors.New("MYSQL_DSN is required when APP_ENV=production"))
+	}
+	if err := validateProdSecret("JWT_SECRET", c.JWTSecret); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateProdSecret("ENCRYPTION_KEY", c.EncryptionKey); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func validateProdSecret(name, val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return fmt.Errorf("%s is required when APP_ENV=production", name)
+	}
+	if len(trimmed) < MinProductionSecretLength {
+		return fmt.Errorf("%s must be at least %d characters when APP_ENV=production (got %d)", name, MinProductionSecretLength, len(trimmed))
+	}
+	lower := strings.ToLower(trimmed)
+	for _, marker := range []string{"change_this", "change-me", "neverbe-testing"} {
+		if strings.Contains(lower, marker) {
+			return fmt.Errorf("%s must not use a placeholder or testing secret in production", name)
+		}
+	}
+	return nil
 }
 
 func (c Config) IsTesting() bool {

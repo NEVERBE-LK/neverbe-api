@@ -853,22 +853,50 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 			"orderId": firstOID, "userId": "guest-old-001",
 			"paymentMethod": "PAYHERE", "paymentMethodId": "pm-003",
 			"customer": map[string]any{
-				"name": "Prior Buyer", "email": "priorbuyer@example.com", "phone": "0778889990", "address": "5 Old Rd", "city": "Galle",
+				"name": "Prior Buyer", "email": "priorbuyer@gmail.com", "phone": "0778889990", "shippingPhone": "0714445556", "address": "5 Old Rd", "city": "Galle",
 			},
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
+
+		// Verify blind-index columns populated deterministically in MySQL
+		var dbEmailHash, dbPhoneHash, dbShipHash string
+		if err := env.DB.QueryRow(
+			`SELECT COALESCE(customer_email_hash,''), COALESCE(customer_phone_hash,''), COALESCE(shipping_phone_hash,'') FROM orders WHERE ref = ?`,
+			firstOID,
+		).Scan(&dbEmailHash, &dbPhoneHash, &dbShipHash); err != nil {
+			t.Fatalf("query order blind hashes: %v", err)
+		}
+		if dbEmailHash != auth.OrderEmailBlindIndex("priorbuyer@gmail.com", env.EncKey) ||
+			dbPhoneHash != auth.OrderPhoneBlindIndex("0778889990", env.EncKey) ||
+			dbShipHash != auth.OrderPhoneBlindIndex("0714445556", env.EncKey) {
+			t.Fatalf("blind-index mismatch: email=%q phone=%q ship=%q", dbEmailHash, dbPhoneHash, dbShipHash)
+		}
 
 		retryW := doOrderReq(map[string]any{
 			"orderId": "TST" + auth.NewRef("", 9, true), "userId": "guest-brand-new-999",
 			"paymentMethod": "PAYHERE", "paymentMethodId": "pm-003",
 			"couponCode": "TNEWBIE10",
 			"customer": map[string]any{
-				"name": "Prior Buyer", "email": "alt@example.com", "phone": "0778889990", "address": "5 Old Rd", "city": "Galle",
+				"name": "Prior Buyer", "email": "alt@example.com", "phone": "+94 77 888 9990", "address": "5 Old Rd", "city": "Galle",
 			},
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		if retryW.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for first_order_only coupon with returning phone + new guest userId, got %d (%s)", retryW.Code, retryW.Body.String())
+		}
+
+		// Also verify Gmail alias / dot variation is blocked via email blind index even with a brand-new phone
+		emailAliasW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "userId": "guest-brand-new-888",
+			"paymentMethod": "PAYHERE", "paymentMethodId": "pm-003",
+			"couponCode": "TNEWBIE10",
+			"customer": map[string]any{
+				"name": "Prior Buyer", "email": "Prior.Buyer+promo@googlemail.com", "phone": "0761112223", "address": "5 Old Rd", "city": "Galle",
+			},
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if emailAliasW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for first_order_only coupon via Gmail blind-index alias, got %d (%s)", emailAliasW.Code, emailAliasW.Body.String())
 		}
 	})
 

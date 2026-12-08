@@ -191,9 +191,13 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 
 		var cRef, cName, cEmail, cPhone, cAddr, cCity, cZip any
 		var sName, sPhone, sAddr, sCity, sZip any
+		var rawEmail, rawPhone, rawShipPhone string
 		if o.Customer != nil {
 			cRef = emptyToNull(o.Customer.ID)
 			cName = emptyToNull(o.Customer.Name)
+			rawEmail = o.Customer.Email
+			rawPhone = o.Customer.Phone
+			rawShipPhone = o.Customer.ShippingPhone
 			cEmail = emptyToNull(auth.EncryptOrderText(o.Customer.Email, r.encryptionKey, o.OrderID))
 			cPhone = emptyToNull(auth.EncryptOrderText(o.Customer.Phone, r.encryptionKey, o.OrderID))
 			cAddr = emptyToNull(auth.EncryptOrderText(o.Customer.Address, r.encryptionKey, o.OrderID))
@@ -205,6 +209,7 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			sCity = emptyToNull(o.Customer.ShippingCity)
 			sZip = emptyToNull(o.Customer.ShippingZip)
 		}
+		cEmailHash, cPhoneHash, sPhoneHash := orderContactBlindHashes(r.encryptionKey, rawEmail, rawPhone, rawShipPhone)
 
 		promoRefsJSON := marshalJSONOrNull(o.AppliedPromotionIDs)
 		ipqsReasonsJSON := marshalJSONOrNull(o.IPQSReasons)
@@ -223,19 +228,20 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			    total, paid_amount, refunded_amount, net_total, invoice_locked,
 			    discount, shipping_fee, transaction_fee_charge, fee, status,
 			    source_from, source_name, store_name, stock_id, stock_ref,
-			    customer_ref, customer_name, customer_email, customer_phone, customer_address, customer_city, customer_zip,
-			    shipping_name, shipping_phone, shipping_address, shipping_city, shipping_zip, delivery_instructions,
+			    customer_ref, customer_name, customer_email, customer_phone, customer_email_hash, customer_phone_hash,
+			    customer_address, customer_city, customer_zip,
+			    shipping_name, shipping_phone, shipping_phone_hash, shipping_address, shipping_city, shipping_zip, delivery_instructions,
 			    coupon_code, applied_coupon_ref, applied_promotion_ref, applied_promotion_refs,
 			    coupon_discount, promotion_discount,
 			    risk_status, ipqs_fraud_score, ipqs_risk_level, ipqs_line_type, ipqs_reasons,
 			    delivery_fee_prepaid, delivery_fee_txn_id, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			o.OrderID, uID, emptyToNull(uRef), emptyToNull(o.PaymentID), payStatus, emptyToNull(o.PaymentMethod), emptyToNull(o.PaymentMethodID),
 			round2Money(o.Total), paidAmount, round2Money(o.Total), invoiceLocked,
 			round2Money(o.Discount), round2Money(o.ShippingFee), round2Money(o.TransactionFeeCharge), round2Money(o.Fee), status,
 			srcName, storeName, stockID, emptyToNull(o.StockID),
-			cRef, cName, cEmail, cPhone, cAddr, cCity, cZip,
-			sName, sPhone, sAddr, sCity, sZip, emptyToNull(o.DeliveryInstructions),
+			cRef, cName, cEmail, cPhone, cEmailHash, cPhoneHash, cAddr, cCity, cZip,
+			sName, sPhone, sPhoneHash, sAddr, sCity, sZip, emptyToNull(o.DeliveryInstructions),
 			emptyToNull(o.CouponCode), emptyToNull(o.AppliedCouponID), emptyToNull(o.AppliedPromotionID), promoRefsJSON,
 			o.CouponDiscount, o.PromotionDiscount,
 			emptyToNull(o.RiskStatus), floatPtrToAny(o.IPQSFraudScore), emptyToNull(o.IPQSRiskLevel), emptyToNull(o.IPQSLineType), ipqsReasonsJSON,

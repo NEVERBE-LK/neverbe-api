@@ -47,13 +47,14 @@ func Error(c *gin.Context, status int, message string, errDetail any) {
 
 // HandleError maps structured *apperror.AppError instances (or unexpected errors) to HTTP responses.
 func HandleError(c *gin.Context, err error) {
+	reqID := c.Writer.Header().Get("X-Request-Id")
 	if appErr, ok := apperror.As(err); ok {
 		if appErr.Code >= 500 && appErr.Err != nil {
-			slog.Error("api request failed", "path", c.FullPath(), "status", appErr.Code, "error", appErr.Err)
+			slog.Error("api request failed", "request_id", reqID, "path", c.FullPath(), "status", appErr.Code, "error", appErr.Err)
 		}
 		Error(c, appErr.Code, appErr.Message, nil)
 		return
 	}
-	slog.Error("unexpected api error", "path", c.FullPath(), "error", err)
+	slog.Error("unexpected api error", "request_id", reqID, "path", c.FullPath(), "error", err)
 	Error(c, http.StatusInternalServerError, "Internal Server Error", nil)
 }

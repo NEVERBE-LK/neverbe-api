@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"server/internal/auth"
 )
 
 func formatTime(t sql.NullTime) string {
@@ -121,4 +123,14 @@ func formatDateString(t sql.NullTime) string {
 		return ""
 	}
 	return t.Time.UTC().Format("2006-01-02")
+}
+
+// orderContactBlindHashes returns normalized HMAC-SHA256 digests (or "" for empty fields, nil if key absent).
+func orderContactBlindHashes(encryptionKey, email, phone, shipPhone string) (emailHash, phoneHash, shipPhoneHash any) {
+	if strings.TrimSpace(encryptionKey) == "" {
+		return nil, nil, nil
+	}
+	return auth.OrderEmailBlindIndex(email, encryptionKey),
+		auth.OrderPhoneBlindIndex(phone, encryptionKey),
+		auth.OrderPhoneBlindIndex(shipPhone, encryptionKey)
 }

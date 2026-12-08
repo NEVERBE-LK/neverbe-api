@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"strings"
 )
 
@@ -114,4 +117,63 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, bool) {
 		}
 	}
 	return bytes.Clone(data[:len(data)-pad]), true
+}
+
+// CanonicalEmail normalizes email addresses (collapses +tag aliases and dots/domain aliases for Gmail).
+func CanonicalEmail(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	parts := strings.SplitN(s, "@", 2)
+	if len(parts) != 2 {
+		return s
+	}
+	local, dom := parts[0], parts[1]
+	if plusIdx := strings.IndexByte(local, '+'); plusIdx >= 0 {
+		local = local[:plusIdx]
+	}
+	if dom == "gmail.com" || dom == "googlemail.com" {
+		local = strings.ReplaceAll(local, ".", "")
+		dom = "gmail.com"
+	}
+	return local + "@" + dom
+}
+
+// NormalizePhoneLast9 extracts digits and retains the trailing 9 digits for Sri Lankan carrier invariance.
+func NormalizePhoneLast9(phone string) string {
+	var b strings.Builder
+	for _, r := range phone {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	d := b.String()
+	if len(d) > 9 {
+		return d[len(d)-9:]
+	}
+	return d
+}
+
+// OrderBlindIndex computes a domain-separated 64-char HMAC-SHA256 hex digest for indexed PII lookup.
+// Returns "" when normalizedValue or secretKey is empty so callers never index empty values.
+func OrderBlindIndex(kind, normalizedValue, secretKey string) string {
+	if normalizedValue == "" || strings.TrimSpace(secretKey) == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secretKey))
+	mac.Write([]byte(kind))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(normalizedValue))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// OrderEmailBlindIndex computes the normalized HMAC-SHA256 blind index for an order email address.
+func OrderEmailBlindIndex(email, secretKey string) string {
+	return OrderBlindIndex("email", CanonicalEmail(email), secretKey)
+}
+
+// OrderPhoneBlindIndex computes the normalized HMAC-SHA256 blind index for an order phone number.
+func OrderPhoneBlindIndex(phone, secretKey string) string {
+	return OrderBlindIndex("phone", NormalizePhoneLast9(phone), secretKey)
 }

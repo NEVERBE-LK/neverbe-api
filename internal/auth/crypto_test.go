@@ -21,3 +21,34 @@ func TestOrderTextRoundTripAndPlaintextPassthrough(t *testing.T) {
 		t.Fatalf("expected plaintext passthrough, got %q", got)
 	}
 }
+
+func TestOrderBlindIndexesAndNormalization(t *testing.T) {
+	secret := "test-blind-index-secret-32-chars!"
+
+	// Email normalization: Gmail dots, +tag, case, googlemail fold all map identically
+	h1 := OrderEmailBlindIndex(" Amal.Perera+promo1@GoogleMail.com ", secret)
+	h2 := OrderEmailBlindIndex("amalperera@gmail.com", secret)
+	if len(h1) != 64 || h1 != h2 {
+		t.Fatalf("expected matching 64-char email blind indexes, got h1=%q h2=%q", h1, h2)
+	}
+
+	// Phone normalization: +94 / leading 0 / spaces collapse to identical last-9-digit blind index
+	p1 := OrderPhoneBlindIndex("+94 77 123 4567", secret)
+	p2 := OrderPhoneBlindIndex("077-123-4567", secret)
+	if len(p1) != 64 || p1 != p2 {
+		t.Fatalf("expected matching 64-char phone blind indexes, got p1=%q p2=%q", p1, p2)
+	}
+
+	// Empty value or missing secret never produces a digest
+	if got := OrderEmailBlindIndex("   ", secret); got != "" {
+		t.Fatalf("expected empty digest for blank email, got %q", got)
+	}
+	if got := OrderPhoneBlindIndex("0771234567", ""); got != "" {
+		t.Fatalf("expected empty digest when secret missing, got %q", got)
+	}
+
+	// Domain separation prevents collision across kinds even on identical normalized string
+	if OrderBlindIndex("email", "123456789", secret) == OrderBlindIndex("phone", "123456789", secret) {
+		t.Fatalf("expected distinct blind indexes across domains")
+	}
+}

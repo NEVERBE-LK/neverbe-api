@@ -25,7 +25,7 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	r := gin.New()
 	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
 	r.TrustedPlatform = gin.PlatformCloudflare
-	r.Use(gin.Logger(), gin.Recovery())
+	r.Use(middleware.RequestID(), middleware.SlogAccessLogger(), middleware.SlogRecovery())
 	origins := cfg.AllowedOrigins
 	if len(origins) == 0 {
 		if cfg.IsProduction() {
@@ -38,8 +38,8 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	r.Use(cors.New(cors.Config{
 		AllowOrigins:     origins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Accept", "Accept-Version", "Authorization", "Content-Length", "Content-MD5", "Content-Type", "Date", "X-CSRF-Token", "X-Requested-With", "X-Api-Version", "X-Guest-Id"},
-		ExposeHeaders:    []string{"Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining"},
+		AllowHeaders:     []string{"Accept", "Accept-Version", "Authorization", "Content-Length", "Content-MD5", "Content-Type", "Date", "X-CSRF-Token", "X-Requested-With", "X-Api-Version", "X-Guest-Id", middleware.RequestIDHeader},
+		ExposeHeaders:    []string{"Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", middleware.RequestIDHeader},
 		AllowCredentials: !allowAll,
 		MaxAge:           24 * time.Hour,
 	}))

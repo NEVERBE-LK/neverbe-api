@@ -42,6 +42,11 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
+	if err := cfg.Validate(); err != nil {
+		slog.Error("invalid production configuration; refusing to boot", "env", cfg.Env, "error", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -55,11 +60,12 @@ func main() {
 		}
 		defer db.Close()
 		slog.Info("connected to MySQL")
-	} else {
-		if cfg.IsProduction() {
-			slog.Error("MYSQL_DSN is required in production")
+
+		if err := database.EnsureOrderBlindIndexes(ctx, db, cfg.EncryptionKey); err != nil {
+			slog.Error("failed to initialize order blind indexes", "error", err)
 			os.Exit(1)
 		}
+	} else {
 		slog.Warn("MYSQL_DSN not set; starting without database connection")
 	}
 
