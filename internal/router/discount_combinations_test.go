@@ -597,4 +597,42 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 			t.Fatalf("expected mixed combo+regular promo suppression total=%.2f, got %.2f (discount=%.2f)", 17000+mixedShip, resp.Data.Total, resp.Data.Discount)
 		}
 	})
+
+	// 13. Combined bundle + individual item of SAME SKU + another discounted individual item (2x quantity + combined order)
+	t.Run("13_CombinedComboAndSameSKUIndividualItems", func(t *testing.T) {
+		var beforeQty int
+		if err := env.DB.QueryRow(`SELECT quantity FROM stock_inventory WHERE product_id = ? AND variant_ref = 'v1' AND size = '42' LIMIT 1`, prod8kID).Scan(&beforeQty); err != nil {
+			t.Fatalf("query before stock: %v", err)
+		}
+
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		items := []map[string]any{
+			{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+			{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+			// Exact same SKU/variant/size (p8Ref v1 42) purchased as a standalone regular item alongside the combo
+			{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1},
+			// Plus a discounted standalone regular item (10000 - 10% = 9000)
+			{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1},
+		}
+		combShip := queryShipping(t, items)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": items,
+		})
+
+		// Expected: 9000 (combo) + 8000 (standalone p8Ref) + 9000 (discounted prod10kDisc10) + combShip = 26000 + combShip
+		// Discount: 3000 (combo savings) + 1000 (item discount) = 4000
+		if resp.Data.Discount != 4000 || resp.Data.Total != 26000+combShip {
+			t.Fatalf("combined combo+same-SKU+individual mismatch: got %+v (expected discount=4000 total=%.2f)", resp.Data, 26000+combShip)
+		}
+
+		var afterQty int
+		if err := env.DB.QueryRow(`SELECT quantity FROM stock_inventory WHERE product_id = ? AND variant_ref = 'v1' AND size = '42' LIMIT 1`, prod8kID).Scan(&afterQty); err != nil {
+			t.Fatalf("query after stock: %v", err)
+		}
+		if beforeQty-afterQty != 2 {
+			t.Fatalf("expected p8Ref stock deduction of 2 (1 combo + 1 standalone), got %d -> %d", beforeQty, afterQty)
+		}
+	})
 }
