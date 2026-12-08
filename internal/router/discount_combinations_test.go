@@ -1,0 +1,600 @@
+package router_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"server/internal/auth"
+)
+
+func round2Test(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+type webOrderResp struct {
+	Data struct {
+		OrderID              string  `json:"orderId"`
+		Total                float64 `json:"total"`
+		Fee                  float64 `json:"fee"`
+		ShippingFee          float64 `json:"shippingFee"`
+		Discount             float64 `json:"discount"`
+		CouponDiscount       float64 `json:"couponDiscount"`
+		PromotionDiscount    float64 `json:"promotionDiscount"`
+		TransactionFeeCharge float64 `json:"transactionFeeCharge"`
+	} `json:"data"`
+}
+
+func TestDiscountIndividualAndAllCombinations(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. Snapshot and temporarily disable any pre-seeded active promotions so
+	//    pre-existing DB rows (e.g. Dec/Jan promos in neverbe_testing) don't interfere.
+	type promoState struct {
+		id       uint64
+		isActive bool
+	}
+	var savedPromos []promoState
+	rows, err := env.DB.Query(`SELECT id, is_active FROM promotions WHERE ref NOT LIKE 'TPRM%'`)
+	if err != nil {
+		t.Fatalf("snapshot promotions: %v", err)
+	}
+	for rows.Next() {
+		var ps promoState
+		if err := rows.Scan(&ps.id, &ps.isActive); err == nil {
+			savedPromos = append(savedPromos, ps)
+		}
+	}
+	rows.Close()
+	if _, err := env.DB.Exec(`UPDATE promotions SET is_active = 0 WHERE ref NOT LIKE 'TPRM%'`); err != nil {
+		t.Fatalf("disable pre-seeded promotions: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, ps := range savedPromos {
+			_, _ = env.DB.Exec(`UPDATE promotions SET is_active = ? WHERE id = ?`, ps.isActive, ps.id)
+		}
+	})
+
+	// 2. Ensure payment methods exist on clean CI DB (preserving existing rows).
+	for _, pm := range []struct {
+		ref, pid, name, avail string
+		fee, custFee          float64
+	}{
+		{"PM-TST-COD", "pm-001", "CASH ON DELIVERY", `["Website","Store"]`, 0, 0},
+		{"PM-TST-KOKO", "pm-006", "KOKO", `["Store","Website"]`, 12.0, 13.5},
+	} {
+		res, err := env.DB.Exec(
+			`INSERT INTO payment_methods (ref, payment_id, name, fee, customer_fee, available, status, is_deleted, created_at, updated_at)
+			 SELECT ?, ?, ?, ?, ?, ?, 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3)
+			 FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM payment_methods WHERE LOWER(payment_id) = LOWER(?) AND is_deleted = 0)`,
+			pm.ref, pm.pid, pm.name, pm.fee, pm.custFee, pm.avail, pm.pid,
+		)
+		if err == nil {
+			if aff, _ := res.RowsAffected(); aff > 0 {
+				ref := pm.ref
+				t.Cleanup(func() {
+					_, _ = env.DB.Exec(`DELETE FROM payment_methods WHERE ref = ?`, ref)
+				})
+			}
+		}
+	}
+
+	// 3. Ensure active shipping rule exists on clean CI DB.
+	var activeRules int
+	_ = env.DB.QueryRow(`SELECT COUNT(*) FROM shipping_rules WHERE is_active = 1`).Scan(&activeRules)
+	if activeRules == 0 {
+		sRes, err := env.DB.Exec(
+			`INSERT INTO shipping_rules (ref, name, min_weight, max_weight, rate, is_active, is_incremental, base_weight, per_kg_rate, created_at, updated_at)
+			 VALUES ('SHP-TST-DISC', 'Standard Test Shipping', 0, 20, 425, 1, 1, 1, 100, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		)
+		if err != nil {
+			t.Fatalf("seed shipping rule: %v", err)
+		}
+		ruleID, _ := sRes.LastInsertId()
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM shipping_rules WHERE id = ?`, ruleID)
+		})
+	}
+
+	// 3b. Query actual KOKO fee percentages (handles both synced neverbe_testing and clean CI DB).
+	var kokoFeePct, kokoCustFeePct float64
+	if err := env.DB.QueryRow(
+		`SELECT fee, customer_fee FROM payment_methods WHERE LOWER(payment_id) = 'pm-006' AND is_deleted = 0 LIMIT 1`,
+	).Scan(&kokoFeePct, &kokoCustFeePct); err != nil {
+		t.Fatalf("query pm-006 fees: %v", err)
+	}
+
+	codPhone := "0779988776"
+	normCodPhone := "94779988776"
+	t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM otp_verifications WHERE phone = ?`, normCodPhone)
+	})
+	seedVerifiedCODOTP := func(t *testing.T) {
+		t.Helper()
+		_, _ = env.DB.Exec(`DELETE FROM otp_verifications WHERE phone = ?`, normCodPhone)
+		if _, err := env.DB.Exec(
+			`INSERT INTO otp_verifications (ref, phone, otp_hash, purpose, verified, verified_at, expires_at, created_at)
+			 VALUES (?, ?, 'testhash', 'COD', 1, UTC_TIMESTAMP(3), DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE), UTC_TIMESTAMP(3))`,
+			auth.NewRef("otp-", 6, true), normCodPhone,
+		); err != nil {
+			t.Fatalf("seed verified OTP: %v", err)
+		}
+	}
+
+	// Helper to seed a product with specific price, discount%, category, brand.
+	seedProd := func(price, discPct float64, category, brand string) (string, int64) {
+		_, prodRef, _, prodID, _ := env.seedStockAndProduct(50, price*0.5, price)
+		if _, err := env.DB.Exec(
+			`UPDATE products SET discount = ?, category = ?, brand = ?, weight = 300 WHERE id = ?`,
+			discPct, category, brand, prodID,
+		); err != nil {
+			t.Fatalf("update seeded product %s: %v", prodRef, err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM stock_inventory WHERE product_id = ?`, prodID)
+		})
+		return prodRef, prodID
+	}
+
+	// Helper to clean up created orders.
+	cleanupOrder := func(orderRef string) {
+		t.Cleanup(func() {
+			var oid uint64
+			if env.DB.QueryRow(`SELECT id FROM orders WHERE ref = ?`, orderRef).Scan(&oid) == nil {
+				_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE order_id = ?`, oid)
+				_, _ = env.DB.Exec(`DELETE FROM erp_notifications WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.orderId')) = ?`, orderRef)
+				_, _ = env.DB.Exec(`DELETE FROM order_status_history WHERE order_id = ?`, oid)
+				_, _ = env.DB.Exec(`DELETE FROM order_payments WHERE order_id = ?`, oid)
+				_, _ = env.DB.Exec(`DELETE FROM order_items WHERE order_id = ?`, oid)
+				_, _ = env.DB.Exec(`DELETE FROM orders WHERE id = ?`, oid)
+			}
+		})
+	}
+
+	// Helper to insert a test promotion and auto-delete in cleanup (and deactivate right after subtest).
+	seedPromo := func(ref, name, pType, condJSON, actJSON string, stackable bool, priority int) func() {
+		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref = ?`, ref)
+		res, err := env.DB.Exec(
+			`INSERT INTO promotions (ref, name, type, status, conditions, actions, stackable, priority, is_active, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, ?, 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+			ref, name, pType, condJSON, actJSON, stackable, priority,
+		)
+		if err != nil {
+			t.Fatalf("seed promo %s: %v", ref, err)
+		}
+		pid, _ := res.LastInsertId()
+		deactivate := func() {
+			_, _ = env.DB.Exec(`DELETE FROM promotions WHERE id = ?`, pid)
+		}
+		t.Cleanup(deactivate)
+		return deactivate
+	}
+
+	// Helper to insert a test coupon and auto-delete in cleanup.
+	seedCoupon := func(ref, code, dType string, dVal float64, maxDisc, minOrder *float64, minQty *int, excludedJSON, endDateSQL string) {
+		_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = ? OR code = ?)`, ref, code)
+		_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = ? OR code = ?`, ref, code)
+		_, err := env.DB.Exec(
+			fmt.Sprintf(`INSERT INTO coupons (ref, code, name, discount_type, discount_value, max_discount, min_order_amount, min_quantity, excluded_products, end_date, status, is_active, is_deleted, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, %s, 'ACTIVE', 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`, endDateSQL),
+			ref, code, "Test "+code, dType, dVal, maxDisc, minOrder, minQty, excludedJSON,
+		)
+		if err != nil {
+			t.Fatalf("seed coupon %s: %v", code, err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = ?)`, ref)
+			_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = ?`, ref)
+		})
+	}
+
+	mustJSON := func(v any) []byte {
+		b, _ := json.Marshal(v)
+		return b
+	}
+
+	orderReqSeq := 1
+	doOrderReq := func(payload map[string]any) *httptest.ResponseRecorder {
+		orderReqSeq++
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/web/orders", bytes.NewReader(mustJSON(payload)))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = fmt.Sprintf("10.0.1.%d:12345", orderReqSeq)
+		w := httptest.NewRecorder()
+		env.Engine.ServeHTTP(w, req)
+		return w
+	}
+
+	placeOrder := func(t *testing.T, payload map[string]any) webOrderResp {
+		t.Helper()
+		if payload["paymentMethod"] == "COD" {
+			seedVerifiedCODOTP(t)
+		}
+		w := doOrderReq(payload)
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/web/orders failed: %d (%s)", w.Code, w.Body.String())
+		}
+		var out webOrderResp
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode order response: %v (%s)", err, w.Body.String())
+		}
+		return out
+	}
+
+	queryShipping := func(t *testing.T, items []map[string]any) float64 {
+		t.Helper()
+		w := env.doReq(http.MethodPost, "/api/v1/web/shipping/calculate", "", mustJSON(map[string]any{"items": items}), "application/json")
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/web/shipping/calculate failed: %d (%s)", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Cost float64 `json:"cost"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
+		return resp.Cost
+	}
+
+	baseCustomer := map[string]any{
+		"name":    "Test Buyer",
+		"email":   "buyer@example.com",
+		"phone":   codPhone,
+		"address": "10 Main Rd",
+		"city":    "Colombo",
+	}
+
+	// Seed shared regular products
+	prod8k, _ := seedProd(8000, 0, "Sneakers", "Nike")
+	prod10kDisc10, _ := seedProd(10000, 10, "Sneakers", "Nike") // 10% -> 1000 off per item
+	prod12kDisc10, _ := seedProd(12000, 10, "Sneakers", "Nike") // 10% -> 1200 off per item
+	prod4k, _ := seedProd(4000, 0, "Slides", "Adidas")
+	prod3k, _ := seedProd(3000, 0, "Slides", "Adidas")
+	prod2k, _ := seedProd(2000, 0, "Accessories", "Nike")
+
+	ship1 := queryShipping(t, []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}})
+	ship3 := queryShipping(t, []map[string]any{
+		{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1},
+		{"itemId": prod4k, "variantId": "v1", "size": "42", "quantity": 1},
+		{"itemId": prod3k, "variantId": "v1", "size": "42", "quantity": 1},
+	})
+
+	// 1. Baseline (no discounts)
+	t.Run("1_Baseline_NoDiscounts", func(t *testing.T) {
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if resp.Data.Discount != 0 || resp.Data.ShippingFee != ship1 || resp.Data.Total != 8000+ship1 {
+			t.Fatalf("baseline mismatch: %+v (ship1=%.2f)", resp.Data, ship1)
+		}
+	})
+
+	// 2. Item discount only
+	t.Run("2_ItemDiscountOnly", func(t *testing.T) {
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if resp.Data.Discount != 1000 || resp.Data.Total != 9000+ship1 {
+			t.Fatalf("item discount only mismatch: %+v", resp.Data)
+		}
+	})
+
+	// 3. Promotions only (FIXED_OFF, PERCENTAGE_OFF capped, BOGO, FREE_SHIPPING)
+	t.Run("3_PromotionsOnly", func(t *testing.T) {
+		rmFix := seedPromo("TPRM_FIX", "Fixed 1500", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":1500}]`, false, 10)
+		oid1 := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid1)
+		r1 := placeOrder(t, map[string]any{
+			"orderId": oid1, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmFix()
+		if r1.Data.Discount != 1500 || r1.Data.Total != 6500+ship1 {
+			t.Fatalf("FIXED_OFF promo mismatch: %+v", r1.Data)
+		}
+
+		rmPct := seedPromo("TPRM_PCT", "50% Max 2000", "PERCENTAGE_OFF", `[]`, `[{"type":"PERCENTAGE_OFF","value":50,"maxDiscount":2000}]`, false, 10)
+		oid2 := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid2)
+		r2 := placeOrder(t, map[string]any{
+			"orderId": oid2, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmPct()
+		if r2.Data.Discount != 2000 || r2.Data.Total != 6000+ship1 {
+			t.Fatalf("PERCENTAGE_OFF capped promo mismatch: %+v", r2.Data)
+		}
+
+		rmBogo := seedPromo("TPRM_BOGO", "BOGO", "BOGO", `[]`, `[{"type":"BOGO"}]`, false, 10)
+		oid3 := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid3)
+		r3 := placeOrder(t, map[string]any{
+			"orderId": oid3, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{
+				{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1},
+				{"itemId": prod4k, "variantId": "v1", "size": "42", "quantity": 1},
+				{"itemId": prod3k, "variantId": "v1", "size": "42", "quantity": 1},
+			},
+		})
+		rmBogo()
+		if r3.Data.Discount != 3000 || r3.Data.Total != 12000+ship3 {
+			t.Fatalf("BOGO promo mismatch: %+v (ship3=%.2f)", r3.Data, ship3)
+		}
+
+		rmFS := seedPromo("TPRM_FS", "Free Ship >= 5000", "FREE_SHIPPING", `[{"type":"MIN_AMOUNT","value":5000}]`, `[{"type":"FREE_SHIPPING"}]`, true, 10)
+		oid4 := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid4)
+		r4 := placeOrder(t, map[string]any{
+			"orderId": oid4, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmFS()
+		if r4.Data.ShippingFee != 0 || r4.Data.Total != 8000 {
+			t.Fatalf("FREE_SHIPPING promo mismatch: %+v", r4.Data)
+		}
+	})
+
+	// 4. Coupon only + validation rejections
+	t.Run("4_CouponOnly_And_Rejections", func(t *testing.T) {
+		max1500 := 1500.0
+		min5000 := 5000.0
+		minQ2 := 2
+		seedCoupon("TCPN_PCT", "TPCT10", "PERCENTAGE", 10, &max1500, &min5000, nil, `[]`, "DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 7 DAY)")
+		seedCoupon("TCPN_FIX", "TFIX1200", "FIXED", 1200, nil, nil, nil, `[]`, "DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 7 DAY)")
+		seedCoupon("TCPN_FS", "TFREESHIP", "FREE_SHIPPING", 0, nil, nil, nil, `[]`, "DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 7 DAY)")
+		seedCoupon("TCPN_EXP", "TEXPIRED", "FIXED", 500, nil, nil, nil, `[]`, "DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 1 DAY)")
+		seedCoupon("TCPN_Q2", "TMINQ2", "FIXED", 500, nil, nil, &minQ2, `[]`, "DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 7 DAY)")
+		seedCoupon("TCPN_EXCL", "TEXCLUDE", "FIXED", 500, nil, nil, nil, fmt.Sprintf(`[%q]`, prod8k), "DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 7 DAY)")
+
+		// Valid PERCENTAGE coupon on 8000 -> 800
+		valW := env.doReq(http.MethodPost, "/api/v1/web/coupons/validate", "", mustJSON(map[string]any{
+			"code": "TPCT10", "cartTotal": 8000,
+			"cartItems": []map[string]any{{"itemId": prod8k, "productId": prod8k, "quantity": 1, "price": 8000}},
+		}), "application/json")
+		if valW.Code != http.StatusOK {
+			t.Fatalf("validate TPCT10 failed: %d (%s)", valW.Code, valW.Body.String())
+		}
+		var vResp struct {
+			Valid    bool    `json:"valid"`
+			Discount float64 `json:"discount"`
+		}
+		_ = json.Unmarshal(valW.Body.Bytes(), &vResp)
+		if !vResp.Valid || vResp.Discount != 800 {
+			t.Fatalf("expected valid TPCT10 discount=800, got %+v", vResp)
+		}
+
+		// Rejections: expired, min amount, min qty, excluded product
+		for _, tc := range []struct {
+			code  string
+			total float64
+		}{
+			{"TEXPIRED", 8000},
+			{"TPCT10", 2000},
+			{"TMINQ2", 8000},
+			{"TEXCLUDE", 8000},
+		} {
+			rw := env.doReq(http.MethodPost, "/api/v1/web/coupons/validate", "", mustJSON(map[string]any{
+				"code": tc.code, "cartTotal": tc.total,
+				"cartItems": []map[string]any{{"itemId": prod8k, "productId": prod8k, "quantity": 1, "price": tc.total}},
+			}), "application/json")
+			var r struct {
+				Valid bool `json:"valid"`
+			}
+			_ = json.Unmarshal(rw.Body.Bytes(), &r)
+			if r.Valid {
+				t.Fatalf("expected coupon %s (total %.0f) to be invalid", tc.code, tc.total)
+			}
+		}
+
+		// Order with FREE_SHIPPING coupon
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		rFS := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"couponCode": "TFREESHIP",
+			"items":      []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if rFS.Data.ShippingFee != 0 || rFS.Data.Total != 8000 {
+			t.Fatalf("FREE_SHIPPING coupon order mismatch: %+v", rFS.Data)
+		}
+	})
+
+	// Seed a Combo product (8000 + 4000 = 12000 original -> 9000 comboPrice, 3000 savings)
+	_, prod8kID := seedProd(8000, 0, "Sneakers", "Nike")
+	_, prod4kID := seedProd(4000, 0, "Slides", "Adidas")
+	var p8Ref, p4Ref string
+	_ = env.DB.QueryRow(`SELECT ref FROM products WHERE id = ?`, prod8kID).Scan(&p8Ref)
+	_ = env.DB.QueryRow(`SELECT ref FROM products WHERE id = ?`, prod4kID).Scan(&p4Ref)
+	comboRef := "TCMB" + auth.NewRef("", 6, true)
+	cRes, err := env.DB.Exec(
+		`INSERT INTO combo_products (ref, name, original_price, combo_price, savings, type, status, is_deleted, created_at, updated_at)
+		 VALUES (?, 'Test Duo', 12000, 9000, 3000, 'BUNDLE', 'ACTIVE', 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		comboRef,
+	)
+	if err != nil {
+		t.Fatalf("seed combo: %v", err)
+	}
+	comboID, _ := cRes.LastInsertId()
+	if _, err := env.DB.Exec(
+		`INSERT INTO combo_items (combo_id, product_id, variant_mode, variant_refs, quantity, required) VALUES (?, ?, 'ALL', '[]', 1, 1), (?, ?, 'ALL', '[]', 1, 1)`,
+		comboID, prod8kID, comboID, prod4kID,
+	); err != nil {
+		t.Fatalf("seed combo_items: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM combo_products WHERE id = ?`, comboID)
+	})
+	comboShip := queryShipping(t, []map[string]any{
+		{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+		{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+	})
+
+	// 5. Combo only
+	t.Run("5_ComboOnly", func(t *testing.T) {
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{
+				{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+				{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+			},
+		})
+		if resp.Data.Total != 9000+comboShip {
+			t.Fatalf("combo only mismatch: total=%.2f expected=%.2f (ship=%.2f)", resp.Data.Total, 9000+comboShip, comboShip)
+		}
+	})
+
+	// 6. Item discount + Promotion (anti-double-dipping)
+	t.Run("6_ItemDiscountPlusPromotion", func(t *testing.T) {
+		rm := seedPromo("TPRM_DIP", "Fixed 2500", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":2500}]`, false, 10)
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rm()
+		// 1000 item discount + 1500 incremental promo = 2500 total discount
+		if resp.Data.PromotionDiscount != 1500 || resp.Data.CouponDiscount != 0 || resp.Data.Discount != 2500 || resp.Data.Total != 7500+ship1 {
+			t.Fatalf("item+promo mismatch: %+v", resp.Data)
+		}
+	})
+
+	// 7. Item discount + Coupon
+	t.Run("7_ItemDiscountPlusCoupon", func(t *testing.T) {
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"couponCode": "TPCT10",
+			"items":      []map[string]any{{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		// 1000 item discount -> net 9000 -> TPCT10 (10%) = 900 -> total discount 1900
+		if resp.Data.CouponDiscount != 900 || resp.Data.PromotionDiscount != 0 || resp.Data.Discount != 1900 || resp.Data.Total != 8100+ship1 {
+			t.Fatalf("item+coupon mismatch: %+v", resp.Data)
+		}
+	})
+
+	// 8. Promotion + Coupon
+	t.Run("8_PromotionPlusCoupon", func(t *testing.T) {
+		rm := seedPromo("TPRM_PC", "Fixed 2000", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":2000}]`, false, 10)
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"couponCode": "TFIX1200",
+			"items":      []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rm()
+		if resp.Data.PromotionDiscount != 2000 || resp.Data.CouponDiscount != 1200 || resp.Data.Discount != 3200 || resp.Data.Total != 4800+ship1 {
+			t.Fatalf("promo+coupon mismatch: %+v", resp.Data)
+		}
+	})
+
+	// 9. Item discount + Promotion + Coupon (ALL 3 TOGETHER) + KOKO fees
+	t.Run("9_AllThreeDiscountsPlusKokoFees", func(t *testing.T) {
+		rmFS := seedPromo("TPRM_ALL_FS", "Free Ship", "FREE_SHIPPING", `[{"type":"MIN_AMOUNT","value":5000}]`, `[{"type":"FREE_SHIPPING"}]`, true, 100)
+		rmFix := seedPromo("TPRM_ALL_FIX", "Fixed 2500", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":2500}]`, false, 50)
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "KOKO", "paymentMethodId": "pm-006", "customer": baseCustomer,
+			"couponCode": "TFIX1200",
+			"items":      []map[string]any{{"itemId": prod12kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmFS()
+		rmFix()
+
+		// 12000 price: itemDisc=1200 (net=10800), promo=2500-1200=1300, coupon=1200 => totalDisc=3700, netItems=8300, ship=0
+		expFee := round2Test(8300 * (kokoCustFeePct / 100.0))
+		expTotal := round2Test(8300 + expFee)
+		expTxFee := round2Test(expTotal * (kokoFeePct / 100.0))
+		if resp.Data.PromotionDiscount != 1300 || resp.Data.CouponDiscount != 1200 || resp.Data.Discount != 3700 ||
+			resp.Data.ShippingFee != 0 || resp.Data.Fee != expFee || resp.Data.Total != expTotal || resp.Data.TransactionFeeCharge != expTxFee {
+			t.Fatalf("all-3+koko mismatch: got %+v (expFee=%.2f expTotal=%.2f expTxFee=%.2f)", resp.Data, expFee, expTotal, expTxFee)
+		}
+	})
+
+	// 10. Over-discount clamping
+	t.Run("10_OverDiscountClamping", func(t *testing.T) {
+		rm := seedPromo("TPRM_OVER", "Fixed 1500", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":1500}]`, false, 10)
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"couponCode": "TFIX1200",
+			"items":      []map[string]any{{"itemId": prod2k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rm()
+		// Cart total=2000; coupon=1200; promo clamped to remaining 800 => discount=2000, netItems=0, total=ship1
+		if resp.Data.CouponDiscount != 1200 || resp.Data.PromotionDiscount != 800 || resp.Data.Discount != 2000 || resp.Data.Total != ship1 {
+			t.Fatalf("over-discount clamping mismatch: %+v (ship1=%.2f)", resp.Data, ship1)
+		}
+	})
+
+	// 11. Dec/Jan stacking regression (FREE_SHIPPING priority=100 stackable + 2500 priority=50 non-stackable + 1000 priority=10 stackable)
+	t.Run("11_DecJanStackingRegression", func(t *testing.T) {
+		rmFS := seedPromo("TPRM_REG_FS", "FS High", "FREE_SHIPPING", `[{"type":"MIN_AMOUNT","value":5000}]`, `[{"type":"FREE_SHIPPING"}]`, true, 100)
+		rm2500 := seedPromo("TPRM_REG_2500", "2500 NonStack", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":2500}]`, false, 50)
+		rm1000 := seedPromo("TPRM_REG_1000", "1000 Stack", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":1000}]`, true, 10)
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmFS()
+		rm2500()
+		rm1000()
+		if resp.Data.ShippingFee != 0 || resp.Data.PromotionDiscount != 2500 || resp.Data.Discount != 2500 || resp.Data.Total != 5500 {
+			t.Fatalf("Dec/Jan stacking regression mismatch: %+v", resp.Data)
+		}
+	})
+
+	// 12. Combo + Coupon 400 & Mixed Combo + Regular promo suppression
+	t.Run("12_ComboCouponRejectionAndPromoSuppression", func(t *testing.T) {
+		seedVerifiedCODOTP(t)
+		badW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"couponCode": "TFIX1200",
+			"items": []map[string]any{
+				{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+				{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+			},
+		})
+		if badW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for combo + coupon, got %d (%s)", badW.Code, badW.Body.String())
+		}
+
+		// Mixed cart: combo (9000) + regular 8000 -> active promotion must be suppressed
+		rm := seedPromo("TPRM_MIX_SUPP", "Fixed 1500", "FIXED_OFF", `[]`, `[{"type":"FIXED_OFF","value":1500}]`, false, 10)
+		oid := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid)
+		mixedShip := queryShipping(t, []map[string]any{
+			{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+			{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+			{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1},
+		})
+		resp := placeOrder(t, map[string]any{
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"items": []map[string]any{
+				{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+				{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
+				{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1},
+			},
+		})
+		rm()
+		// No promo applied -> total = 9000 (combo) + 8000 (regular) + mixedShip = 17000 + mixedShip
+		if resp.Data.Total != 17000+mixedShip {
+			t.Fatalf("expected mixed combo+regular promo suppression total=%.2f, got %.2f (discount=%.2f)", 17000+mixedShip, resp.Data.Total, resp.Data.Discount)
+		}
+	})
+}

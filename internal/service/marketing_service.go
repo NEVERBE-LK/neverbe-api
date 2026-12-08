@@ -770,9 +770,18 @@ func (s *MarketingService) CalculateCartPromotions(ctx context.Context, items []
 	if err != nil {
 		return 0, false, nil, err
 	}
-	sort.Slice(promos, func(i, j int) bool { return promos[i].Priority > promos[j].Priority })
-
 	items = s.enrichCartCheckItems(ctx, items)
+	totalDiscount, freeShipping, promoIDs := evaluatePromotions(promos, items, cartTotal)
+	return totalDiscount, freeShipping, promoIDs, nil
+}
+
+// evaluatePromotions runs pure cart promotion evaluation ordered by descending priority.
+// Stackable FREE_SHIPPING flags never block a non-stackable monetary promotion (and vice versa).
+func evaluatePromotions(promos []domain.Promotion, items []domain.CartCheckItem, cartTotal float64) (float64, bool, []string) {
+	ordered := make([]domain.Promotion, len(promos))
+	copy(ordered, promos)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Priority > ordered[j].Priority })
+
 	cartNetTotal := sumCartCheckItemsNet(items)
 	if len(items) == 0 && cartTotal > 0 {
 		cartNetTotal = round2(cartTotal)
@@ -780,13 +789,11 @@ func (s *MarketingService) CalculateCartPromotions(ctx context.Context, items []
 
 	totalDiscount := 0.0
 	freeShipping := false
+	hasMonetaryPromo := false
+	monetaryLocked := false
 	var promoIDs []string
-	for _, p := range promos {
+	for _, p := range ordered {
 		if p.UsageLimit != nil && *p.UsageLimit > 0 && p.UsageCount >= *p.UsageLimit {
-			continue
-		}
-		// Never combine a non-stackable lower-priority promo onto an already applied promotion.
-		if !p.Stackable && len(promoIDs) > 0 {
 			continue
 		}
 
@@ -800,11 +807,18 @@ func (s *MarketingService) CalculateCartPromotions(ctx context.Context, items []
 
 		actType, val, maxDisc := extractPromoAction(p)
 		if actType == "FREE_SHIPPING" {
+			if !p.Stackable && (hasMonetaryPromo || freeShipping) {
+				continue
+			}
 			freeShipping = true
 			promoIDs = append(promoIDs, p.ID)
 			if !p.Stackable {
-				break
+				monetaryLocked = true
 			}
+			continue
+		}
+
+		if monetaryLocked || (!p.Stackable && hasMonetaryPromo) {
 			continue
 		}
 
@@ -854,12 +868,13 @@ func (s *MarketingService) CalculateCartPromotions(ctx context.Context, items []
 		if d > 0 {
 			totalDiscount = round2(totalDiscount + d)
 			promoIDs = append(promoIDs, p.ID)
+			hasMonetaryPromo = true
 			if !p.Stackable {
-				break
+				monetaryLocked = true
 			}
 		}
 	}
-	return totalDiscount, freeShipping, promoIDs, nil
+	return totalDiscount, freeShipping, promoIDs
 }
 
 func eligiblePromotionItems(p domain.Promotion, items []domain.CartCheckItem) []domain.CartCheckItem {
