@@ -28,7 +28,7 @@ func resolveProductAndStockIDsForUpdate(ctx context.Context, tx *sql.Tx, product
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM products WHERE ref = ? AND is_deleted = 0 LIMIT 1 FOR UPDATE`, productRef).Scan(&prodID); err != nil {
 		return 0, 0, err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND is_deleted = 0 LIMIT 1`, stockRef).Scan(&stockID); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND is_deleted = 0 LIMIT 1 LOCK IN SHARE MODE`, stockRef).Scan(&stockID); err != nil {
 		return 0, 0, err
 	}
 	return prodID, stockID, nil

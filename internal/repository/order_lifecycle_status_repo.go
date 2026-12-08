@@ -18,21 +18,20 @@ func (r *OrderRepository) CreateManualOrderTx(ctx context.Context, o domain.Orde
 	source := domain.NormalizeOrderSource(o.From)
 	isStore := domain.IsStoreOrder(source)
 
-	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
-		var stockID any
-		if o.StockID != "" {
-			var stID uint64
-			if tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? LIMIT 1`, o.StockID).Scan(&stID) == nil {
-				stockID = stID
-			}
+	var stockID any
+	if o.StockID != "" {
+		var stID uint64
+		if r.db.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? LIMIT 1`, o.StockID).Scan(&stID) == nil {
+			stockID = stID
 		}
+	}
+	buyingPrices := r.preloadItemBuyingPrices(ctx, o.Items)
+	itemOrder := sortOrderItemIndices(o.Items)
 
-		// Deduct inventory in deterministic item order & populate buying price
-		for _, idx := range sortOrderItemIndices(o.Items) {
-			it := &o.Items[idx]
-			if it.BuyingPrice == 0 && it.ItemID != "" {
-				_ = tx.QueryRowContext(ctx, `SELECT buying_price FROM products WHERE ref = ? LIMIT 1`, it.ItemID).Scan(&it.BuyingPrice)
-			}
+	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
+		// Deduct inventory in deterministic item order before any other writes.
+		for _, idx := range itemOrder {
+			it := o.Items[idx]
 			if _, err := DeductStockTx(ctx, tx, it.ItemID, it.VariantID, it.Size, o.StockID, it.Quantity); err != nil {
 				return err
 			}
@@ -146,13 +145,13 @@ func (r *OrderRepository) CreateManualOrderTx(ctx context.Context, o domain.Orde
 		}
 		orderInternalID, _ := res.LastInsertId()
 
-		for _, it := range o.Items {
+		for i, it := range o.Items {
 			if _, err := tx.ExecContext(
 				ctx,
 				`INSERT INTO order_items (order_id, item_ref, variant_ref, name, variant_name, size, quantity, price, buying_price, discount, thumbnail, item_type, brand, category, weight)
 				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				orderInternalID, it.ItemID, emptyToNull(it.VariantID), emptyToNull(it.Name), emptyToNull(it.VariantName),
-				emptyToNull(it.Size), it.Quantity, it.Price, it.BuyingPrice, it.Discount, emptyToNull(it.Thumbnail),
+				emptyToNull(it.Size), it.Quantity, it.Price, buyingPrices[i], it.Discount, emptyToNull(it.Thumbnail),
 				emptyToNull(it.ItemType), emptyToNull(it.Brand), emptyToNull(it.Category), it.Weight,
 			); err != nil {
 				return err

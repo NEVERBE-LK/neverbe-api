@@ -136,161 +136,157 @@ func (r *OrderRepository) FindOrdersByUserRef(ctx context.Context, userRef strin
 	return orders, nil
 }
 
+// preloadItemBuyingPrices reads missing unit buying_price values outside the write transaction
+// so plain SELECTs never open an early REPEATABLE-READ snapshot before FOR UPDATE stock locks.
+func (r *OrderRepository) preloadItemBuyingPrices(ctx context.Context, items []domain.OrderItem) []float64 {
+	prices := make([]float64, len(items))
+	for i, it := range items {
+		prices[i] = it.BuyingPrice
+		if prices[i] == 0 && it.ItemID != "" {
+			_ = r.db.QueryRowContext(ctx, `SELECT buying_price FROM products WHERE ref = ? LIMIT 1`, it.ItemID).Scan(&prices[i])
+		}
+	}
+	return prices
+}
+
+func sortedUniqueNonEmptyRefs(refs []string) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(refs))
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if _, ok := seen[ref]; !ok {
+			seen[ref] = struct{}{}
+			out = append(out, ref)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func applyPromotionsTx(ctx context.Context, tx *sql.Tx, promoRefs []string) error {
+	for _, promoRef := range promoRefs {
+		resPrm, err := tx.ExecContext(
+			ctx,
+			`UPDATE promotions SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3)
+			 WHERE ref = ? AND is_active = 1 AND is_deleted = 0
+			   AND (usage_limit IS NULL OR usage_limit <= 0 OR usage_count < usage_limit)`,
+			promoRef,
+		)
+		if err != nil {
+			return err
+		}
+		if aff, _ := resPrm.RowsAffected(); aff == 0 {
+			return apperror.Conflict("A promotion in your bag just reached its usage limit — please review your updated checkout and try again.")
+		}
+	}
+	return nil
+}
+
 // CreateWebsiteOrderTx deducts stock, persists a website order with encrypted PII, and records coupon/promo usage.
 func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Order, couponTrackingUser string) (*domain.Order, error) {
+	// Resolve read-only master lookups and buying prices before beginning the transaction so no
+	// plain SELECT opens a REPEATABLE-READ snapshot before FOR UPDATE locks are acquired.
+	var stockID any
+	if o.StockID != "" {
+		var stID uint64
+		if r.db.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND status = 1 AND is_deleted = 0 LIMIT 1`, o.StockID).Scan(&stID) == nil {
+			stockID = stID
+		}
+	}
+	if stockID == nil {
+		return nil, fmt.Errorf("active online stock location not found")
+	}
+
+	var uID any
+	var uRef string
+	if o.UserID != nil && *o.UserID != "" {
+		uRef = *o.UserID
+		var internalUID uint64
+		if r.db.QueryRowContext(ctx, `SELECT id FROM users WHERE ref = ? LIMIT 1`, uRef).Scan(&internalUID) == nil {
+			uID = internalUID
+		}
+	}
+
+	buyingPrices := r.preloadItemBuyingPrices(ctx, o.Items)
+	itemOrder := sortOrderItemIndices(o.Items)
+	promoRefs := sortedUniqueNonEmptyRefs(o.AppliedPromotionIDs)
+
+	payStatus := o.PaymentStatus
+	if payStatus == "" {
+		payStatus = "Pending"
+	}
+	status := o.Status
+	if status == "" {
+		status = "Pending"
+	}
+	srcName := o.SourceName
+	if srcName == "" {
+		srcName = "Website"
+	}
+	storeName := o.StoreName
+	if storeName == "" {
+		storeName = "Online Store"
+	}
+
+	var cRef, cName, cEmail, cPhone, cAddr, cCity, cZip any
+	var sName, sPhone, sAddr, sCity, sZip any
+	var rawEmail, rawPhone, rawShipPhone, custTrackingID string
+	if o.Customer != nil {
+		cRef = emptyToNull(o.Customer.ID)
+		cName = emptyToNull(o.Customer.Name)
+		rawEmail = o.Customer.Email
+		rawPhone = o.Customer.Phone
+		rawShipPhone = o.Customer.ShippingPhone
+		custTrackingID = strings.TrimSpace(o.Customer.ID)
+		cEmail = emptyToNull(auth.EncryptOrderText(o.Customer.Email, r.encryptionKey, o.OrderID))
+		cPhone = emptyToNull(auth.EncryptOrderText(o.Customer.Phone, r.encryptionKey, o.OrderID))
+		cAddr = emptyToNull(auth.EncryptOrderText(o.Customer.Address, r.encryptionKey, o.OrderID))
+		cCity = emptyToNull(o.Customer.City)
+		cZip = emptyToNull(o.Customer.Zip)
+		sName = emptyToNull(o.Customer.ShippingName)
+		sPhone = emptyToNull(auth.EncryptOrderText(o.Customer.ShippingPhone, r.encryptionKey, o.OrderID))
+		sAddr = emptyToNull(auth.EncryptOrderText(o.Customer.ShippingAddress, r.encryptionKey, o.OrderID))
+		sCity = emptyToNull(o.Customer.ShippingCity)
+		sZip = emptyToNull(o.Customer.ShippingZip)
+	}
+	cEmailHash, cPhoneHash, sPhoneHash := orderContactBlindHashes(r.encryptionKey, rawEmail, rawPhone, rawShipPhone)
+	promoRefsJSON := marshalJSONOrNull(o.AppliedPromotionIDs)
+	ipqsReasonsJSON := marshalJSONOrNull(o.IPQSReasons)
+
+	paidAmount := 0.0
+	invoiceLocked := 0
+	if strings.EqualFold(payStatus, domain.PaymentStatusPaid) {
+		paidAmount = round2Money(o.Total)
+		invoiceLocked = 1
+	}
+
+	plainEmail := strings.TrimSpace(rawEmail)
+	plainPhone := firstNonEmptyRepo(rawPhone, rawShipPhone)
+	chkUser := firstNonEmptyRepo(uRef, custTrackingID)
+	sysActor := domain.OrderActor{Ref: uRef, Name: "Website Checkout", Role: "Customer"}
+
 	now := time.Now().UTC()
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
-		var stockID any
-		if o.StockID != "" {
-			var stID uint64
-			if tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND status = 1 AND is_deleted = 0 LIMIT 1`, o.StockID).Scan(&stID) == nil {
-				stockID = stID
-			}
-		}
-		if stockID == nil {
-			return fmt.Errorf("active online stock location not found")
-		}
-
-		// Deduct inventory in deterministic item order & enrich buying price per item
-		for _, idx := range sortOrderItemIndices(o.Items) {
-			it := &o.Items[idx]
-			if it.BuyingPrice == 0 && it.ItemID != "" {
-				_ = tx.QueryRowContext(ctx, `SELECT buying_price FROM products WHERE ref = ? LIMIT 1`, it.ItemID).Scan(&it.BuyingPrice)
-			}
+		// 1. Acquire all contended row locks (products/stock -> coupon -> promotions) in deterministic order
+		// before running any plain SELECTs, preventing MariaDB REPEATABLE-READ snapshot conflicts (1020).
+		for _, idx := range itemOrder {
+			it := o.Items[idx]
 			if _, err := DeductStockTx(ctx, tx, it.ItemID, it.VariantID, it.Size, o.StockID, it.Quantity); err != nil {
 				return err
 			}
 		}
 
-		var uID any
-		var uRef string
-		if o.UserID != nil && *o.UserID != "" {
-			uRef = *o.UserID
-			var internalUID uint64
-			if tx.QueryRowContext(ctx, `SELECT id FROM users WHERE ref = ? LIMIT 1`, uRef).Scan(&internalUID) == nil {
-				uID = internalUID
-			}
-		}
-
-		payStatus := o.PaymentStatus
-		if payStatus == "" {
-			payStatus = "Pending"
-		}
-		status := o.Status
-		if status == "" {
-			status = "Pending"
-		}
-		srcName := o.SourceName
-		if srcName == "" {
-			srcName = "Website"
-		}
-		storeName := o.StoreName
-		if storeName == "" {
-			storeName = "Online Store"
-		}
-
-		var cRef, cName, cEmail, cPhone, cAddr, cCity, cZip any
-		var sName, sPhone, sAddr, sCity, sZip any
-		var rawEmail, rawPhone, rawShipPhone string
-		if o.Customer != nil {
-			cRef = emptyToNull(o.Customer.ID)
-			cName = emptyToNull(o.Customer.Name)
-			rawEmail = o.Customer.Email
-			rawPhone = o.Customer.Phone
-			rawShipPhone = o.Customer.ShippingPhone
-			cEmail = emptyToNull(auth.EncryptOrderText(o.Customer.Email, r.encryptionKey, o.OrderID))
-			cPhone = emptyToNull(auth.EncryptOrderText(o.Customer.Phone, r.encryptionKey, o.OrderID))
-			cAddr = emptyToNull(auth.EncryptOrderText(o.Customer.Address, r.encryptionKey, o.OrderID))
-			cCity = emptyToNull(o.Customer.City)
-			cZip = emptyToNull(o.Customer.Zip)
-			sName = emptyToNull(o.Customer.ShippingName)
-			sPhone = emptyToNull(auth.EncryptOrderText(o.Customer.ShippingPhone, r.encryptionKey, o.OrderID))
-			sAddr = emptyToNull(auth.EncryptOrderText(o.Customer.ShippingAddress, r.encryptionKey, o.OrderID))
-			sCity = emptyToNull(o.Customer.ShippingCity)
-			sZip = emptyToNull(o.Customer.ShippingZip)
-		}
-		cEmailHash, cPhoneHash, sPhoneHash := orderContactBlindHashes(r.encryptionKey, rawEmail, rawPhone, rawShipPhone)
-
-		promoRefsJSON := marshalJSONOrNull(o.AppliedPromotionIDs)
-		ipqsReasonsJSON := marshalJSONOrNull(o.IPQSReasons)
-
-		paidAmount := 0.0
-		invoiceLocked := 0
-		if strings.EqualFold(payStatus, domain.PaymentStatusPaid) {
-			paidAmount = round2Money(o.Total)
-			invoiceLocked = 1
-		}
-
-		res, err := tx.ExecContext(
-			ctx,
-			`INSERT INTO orders (
-			    ref, user_id, user_ref, payment_id, payment_status, payment_method, payment_method_ref,
-			    total, paid_amount, refunded_amount, net_total, invoice_locked,
-			    discount, shipping_fee, transaction_fee_charge, fee, status,
-			    source_from, source_name, store_name, stock_id, stock_ref,
-			    customer_ref, customer_name, customer_email, customer_phone, customer_email_hash, customer_phone_hash,
-			    customer_address, customer_city, customer_zip,
-			    shipping_name, shipping_phone, shipping_phone_hash, shipping_address, shipping_city, shipping_zip, delivery_instructions,
-			    coupon_code, applied_coupon_ref, applied_promotion_ref, applied_promotion_refs,
-			    coupon_discount, promotion_discount,
-			    risk_status, ipqs_fraud_score, ipqs_risk_level, ipqs_line_type, ipqs_reasons,
-			    delivery_fee_prepaid, delivery_fee_txn_id, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			o.OrderID, uID, emptyToNull(uRef), emptyToNull(o.PaymentID), payStatus, emptyToNull(o.PaymentMethod), emptyToNull(o.PaymentMethodID),
-			round2Money(o.Total), paidAmount, round2Money(o.Total), invoiceLocked,
-			round2Money(o.Discount), round2Money(o.ShippingFee), round2Money(o.TransactionFeeCharge), round2Money(o.Fee), status,
-			srcName, storeName, stockID, emptyToNull(o.StockID),
-			cRef, cName, cEmail, cPhone, cEmailHash, cPhoneHash, cAddr, cCity, cZip,
-			sName, sPhone, sPhoneHash, sAddr, sCity, sZip, emptyToNull(o.DeliveryInstructions),
-			emptyToNull(o.CouponCode), emptyToNull(o.AppliedCouponID), emptyToNull(o.AppliedPromotionID), promoRefsJSON,
-			o.CouponDiscount, o.PromotionDiscount,
-			emptyToNull(o.RiskStatus), floatPtrToAny(o.IPQSFraudScore), emptyToNull(o.IPQSRiskLevel), emptyToNull(o.IPQSLineType), ipqsReasonsJSON,
-			boolToTinyInt(o.DeliveryFeePrepaid), emptyToNull(o.DeliveryFeeTxnID), now, now,
-		)
-		if err != nil {
-			return err
-		}
-		orderInternalID, _ := res.LastInsertId()
-
-		for _, it := range o.Items {
-			if _, err := tx.ExecContext(
-				ctx,
-				`INSERT INTO order_items (order_id, item_ref, variant_ref, name, variant_name, size, quantity, price, buying_price, discount, thumbnail, item_type, brand, category, weight, max_quantity, combo_ref, combo_name, is_combo_item)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				orderInternalID, it.ItemID, emptyToNull(it.VariantID), emptyToNull(it.Name), emptyToNull(it.VariantName),
-				emptyToNull(it.Size), it.Quantity, it.Price, it.BuyingPrice, it.Discount, emptyToNull(it.Thumbnail),
-				emptyToNull(it.ItemType), emptyToNull(it.Brand), emptyToNull(it.Category), it.Weight, it.MaxQuantity,
-				emptyToNull(it.ComboID), emptyToNull(it.ComboName), boolToTinyInt(it.IsComboItem),
-			); err != nil {
-				return err
-			}
-		}
-
-		sysActor := domain.OrderActor{Ref: uRef, Name: "Website Checkout", Role: "Customer"}
-		if paidAmount > 0 {
-			if err := appendOrderPaymentTx(ctx, tx, uint64(orderInternalID), o.OrderID, domain.OrderPayment{
-				ID:              o.PaymentID,
-				PaymentType:     "SALE",
-				PaymentMethod:   o.PaymentMethod,
-				PaymentMethodID: o.PaymentMethodID,
-				Amount:          paidAmount,
-			}, sysActor, now); err != nil {
-				return err
-			}
-		}
-
-		if err := appendOrderHistoryTx(
-			ctx, tx, uint64(orderInternalID), "", status, payStatus, "CREATED",
-			sysActor, "", fmt.Sprintf("Website order placed (%s)", o.PaymentMethod),
-			map[string]any{"source": "Website", "sourceName": srcName, "paymentMethod": o.PaymentMethod, "total": o.Total}, now,
-		); err != nil {
-			return err
-		}
-
+		var couponID uint64
+		var perUserLimit sql.NullInt64
+		var firstOrderOnly bool
 		if o.AppliedCouponID != "" {
-			var couponID uint64
-			var usageLimit, perUserLimit sql.NullInt64
-			var firstOrderOnly, isActive, isDeleted bool
+			var usageLimit sql.NullInt64
+			var isActive, isDeleted bool
 			var couponStatus string
 			err := tx.QueryRowContext(
 				ctx,
@@ -304,17 +300,17 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			if err != nil {
 				return err
 			}
+		}
 
-			var plainEmail, plainPhone, custTrackingID string
-			if o.Customer != nil {
-				plainEmail = strings.TrimSpace(o.Customer.Email)
-				plainPhone = firstNonEmptyRepo(o.Customer.Phone, o.Customer.ShippingPhone)
-				custTrackingID = strings.TrimSpace(o.Customer.ID)
+		if len(promoRefs) > 0 {
+			if err := applyPromotionsTx(ctx, tx, promoRefs); err != nil {
+				return err
 			}
-			chkUser := firstNonEmptyRepo(uRef, custTrackingID)
+		}
 
-			// Re-verify per-customer limits against DB state AFTER acquiring the coupon row lock,
-			// reusing the active transaction so concurrent checkouts never exhaust the connection pool.
+		// 2. Verify per-customer coupon eligibility and atomically consume the coupon allowance
+		// while the coupon row lock is already held.
+		if couponID > 0 {
 			if firstOrderOnly && (isTrackableUserRef(chkUser) || plainEmail != "" || plainPhone != "") {
 				hasPrior, err := hasPriorOrderDB(ctx, tx, r.encryptionKey, o.OrderID, chkUser, plainEmail, plainPhone)
 				if err != nil {
@@ -347,7 +343,75 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			if aff, _ := resCpn.RowsAffected(); aff == 0 {
 				return apperror.BadRequest("Coupon Invalid: Coupon usage limit reached")
 			}
+		}
 
+		// 3. Persist the order, items, payments, audit history, and coupon usage record.
+		res, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO orders (
+			    ref, user_id, user_ref, payment_id, payment_status, payment_method, payment_method_ref,
+			    total, paid_amount, refunded_amount, net_total, invoice_locked,
+			    discount, shipping_fee, transaction_fee_charge, fee, status,
+			    source_from, source_name, store_name, stock_id, stock_ref,
+			    customer_ref, customer_name, customer_email, customer_phone, customer_email_hash, customer_phone_hash,
+			    customer_address, customer_city, customer_zip,
+			    shipping_name, shipping_phone, shipping_phone_hash, shipping_address, shipping_city, shipping_zip, delivery_instructions,
+			    coupon_code, applied_coupon_ref, applied_promotion_ref, applied_promotion_refs,
+			    coupon_discount, promotion_discount,
+			    risk_status, ipqs_fraud_score, ipqs_risk_level, ipqs_line_type, ipqs_reasons,
+			    delivery_fee_prepaid, delivery_fee_txn_id, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'Website', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			o.OrderID, uID, emptyToNull(uRef), emptyToNull(o.PaymentID), payStatus, emptyToNull(o.PaymentMethod), emptyToNull(o.PaymentMethodID),
+			round2Money(o.Total), paidAmount, round2Money(o.Total), invoiceLocked,
+			round2Money(o.Discount), round2Money(o.ShippingFee), round2Money(o.TransactionFeeCharge), round2Money(o.Fee), status,
+			srcName, storeName, stockID, emptyToNull(o.StockID),
+			cRef, cName, cEmail, cPhone, cEmailHash, cPhoneHash, cAddr, cCity, cZip,
+			sName, sPhone, sPhoneHash, sAddr, sCity, sZip, emptyToNull(o.DeliveryInstructions),
+			emptyToNull(o.CouponCode), emptyToNull(o.AppliedCouponID), emptyToNull(o.AppliedPromotionID), promoRefsJSON,
+			o.CouponDiscount, o.PromotionDiscount,
+			emptyToNull(o.RiskStatus), floatPtrToAny(o.IPQSFraudScore), emptyToNull(o.IPQSRiskLevel), emptyToNull(o.IPQSLineType), ipqsReasonsJSON,
+			boolToTinyInt(o.DeliveryFeePrepaid), emptyToNull(o.DeliveryFeeTxnID), now, now,
+		)
+		if err != nil {
+			return err
+		}
+		orderInternalID, _ := res.LastInsertId()
+
+		for i, it := range o.Items {
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO order_items (order_id, item_ref, variant_ref, name, variant_name, size, quantity, price, buying_price, discount, thumbnail, item_type, brand, category, weight, max_quantity, combo_ref, combo_name, is_combo_item)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				orderInternalID, it.ItemID, emptyToNull(it.VariantID), emptyToNull(it.Name), emptyToNull(it.VariantName),
+				emptyToNull(it.Size), it.Quantity, it.Price, buyingPrices[i], it.Discount, emptyToNull(it.Thumbnail),
+				emptyToNull(it.ItemType), emptyToNull(it.Brand), emptyToNull(it.Category), it.Weight, it.MaxQuantity,
+				emptyToNull(it.ComboID), emptyToNull(it.ComboName), boolToTinyInt(it.IsComboItem),
+			); err != nil {
+				return err
+			}
+		}
+
+		if paidAmount > 0 {
+			if err := appendOrderPaymentTx(ctx, tx, uint64(orderInternalID), o.OrderID, domain.OrderPayment{
+				ID:              o.PaymentID,
+				PaymentType:     "SALE",
+				PaymentMethod:   o.PaymentMethod,
+				PaymentMethodID: o.PaymentMethodID,
+				Amount:          paidAmount,
+			}, sysActor, now); err != nil {
+				return err
+			}
+		}
+
+		if err := appendOrderHistoryTx(
+			ctx, tx, uint64(orderInternalID), "", status, payStatus, "CREATED",
+			sysActor, "", fmt.Sprintf("Website order placed (%s)", o.PaymentMethod),
+			map[string]any{"source": "Website", "sourceName": srcName, "paymentMethod": o.PaymentMethod, "total": o.Total}, now,
+		); err != nil {
+			return err
+		}
+
+		if couponID > 0 {
 			resCU, err := tx.ExecContext(
 				ctx,
 				`INSERT INTO coupon_usage (ref, coupon_id, user_ref, order_ref, discount_applied, used_at) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -362,35 +426,6 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			}
 		}
 
-		if len(o.AppliedPromotionIDs) > 0 {
-			seenPromo := make(map[string]struct{}, len(o.AppliedPromotionIDs))
-			promoRefs := make([]string, 0, len(o.AppliedPromotionIDs))
-			for _, ref := range o.AppliedPromotionIDs {
-				if ref == "" {
-					continue
-				}
-				if _, ok := seenPromo[ref]; !ok {
-					seenPromo[ref] = struct{}{}
-					promoRefs = append(promoRefs, ref)
-				}
-			}
-			sort.Strings(promoRefs)
-			for _, promoRef := range promoRefs {
-				resPrm, err := tx.ExecContext(
-					ctx,
-					`UPDATE promotions SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3)
-					 WHERE ref = ? AND is_active = 1 AND is_deleted = 0
-					   AND (usage_limit IS NULL OR usage_limit <= 0 OR usage_count < usage_limit)`,
-					promoRef,
-				)
-				if err != nil {
-					return err
-				}
-				if aff, _ := resPrm.RowsAffected(); aff == 0 {
-					return apperror.Conflict("A promotion in your bag just reached its usage limit — please review your updated checkout and try again.")
-				}
-			}
-		}
 		return nil
 	})
 	if err != nil {

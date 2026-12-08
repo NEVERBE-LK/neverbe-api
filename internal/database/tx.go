@@ -3,7 +3,12 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"server/internal/auth"
 )
@@ -68,12 +73,60 @@ type Querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+const maxTxRetries = 5
+
+func isRetryableTxErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return mysqlErr.Number == 1020 || mysqlErr.Number == 1213
+	}
+	return false
+}
+
 // WithTx executes fn inside a SQL transaction, committing on success and rolling back on error or panic.
+// Transient serialization/concurrency errors (MariaDB ER_CHECKREAD 1020 and deadlock 1213) are retried
+// with brief jittered backoff up to maxTxRetries times. Callers must make fn safe to re-run from scratch.
 func WithTx(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {
 	if db == nil {
 		return fmt.Errorf("database connection is nil")
 	}
+	return execWithRetry(ctx, func() error {
+		return execTxOnce(ctx, db, fn)
+	})
+}
 
+func execWithRetry(ctx context.Context, attemptFn func() error) error {
+	var lastErr error
+	for attempt := 0; attempt < maxTxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		err := attemptFn()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isRetryableTxErr(err) || attempt == maxTxRetries-1 {
+			return err
+		}
+
+		backoff := time.Duration(5*(attempt+1)+rand.IntN(10)) * time.Millisecond
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+func execTxOnce(ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
