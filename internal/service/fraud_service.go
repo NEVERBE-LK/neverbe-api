@@ -196,11 +196,13 @@ func (s *FraudService) calculateLocalFraudRisk(ctx context.Context, data Custome
 	reasons = append(reasons, addrReasons...)
 
 	historyScore, trustBonus, recentOrders24h := 0, 0, 0
+	isBlacklisted := false
 	var matchedFields any
 	if s.orderRepo != nil {
 		if hist, err := s.orderRepo.EvaluateCustomerRisk(ctx, normPhone, normEmail, fullName, normAddr); err == nil {
 			matchedFields = hist["matchedFields"]
 			if bl, _ := hist["isBlacklisted"].(bool); bl {
+				isBlacklisted = true
 				historyScore += 75
 				blRsn, _ := hist["blacklistReason"].(string)
 				if blRsn == "" {
@@ -239,7 +241,7 @@ func (s *FraudService) calculateLocalFraudRisk(ctx context.Context, data Custome
 				historyScore += 25
 				reasons = append(reasons, fmt.Sprintf("Repeated order cancellations (%d cancelled, 0 completed)", cancelled))
 			}
-			if succ >= 2 && refused == 0 && recentOrders24h < 3 {
+			if !isBlacklisted && succ >= 2 && refused == 0 && recentOrders24h < 3 {
 				trustBonus = succ * 20
 				if trustBonus > 50 {
 					trustBonus = 50
@@ -251,9 +253,10 @@ func (s *FraudService) calculateLocalFraudRisk(ctx context.Context, data Custome
 
 	rawSum := phoneScore + emailScore + addressScore + nameScore + historyScore + entropyPenalty - trustBonus
 	prob, scaled := logisticProbability(float64(rawSum))
+	isHighRisk := scaled >= threshold || isBlacklisted || historyScore >= 75
 	return map[string]any{
 		"finalScore":      scaled,
-		"isHighRisk":      scaled >= threshold,
+		"isHighRisk":      isHighRisk,
 		"probability":     prob,
 		"entropyScore":    shannonEntropy(strings.TrimSpace(fullName + " " + normAddr + " " + normEmail)),
 		"recentOrders24h": recentOrders24h,

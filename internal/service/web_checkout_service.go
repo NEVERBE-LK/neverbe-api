@@ -535,8 +535,12 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 
 	// Set canonical initial lifecycle status based on authoritative payment/risk state:
 	// - Verified normal COD -> Processing (ready to pick/pack)
+	// - High-risk COD with zero delivery fee (free shipping) cannot collect prepaid delivery fee, so require online payment
 	// - Unpaid IPG (PayHere/Koko) or High-Risk COD awaiting prepaid delivery fee -> Pending
 	isHighRiskPendingPre := isCOD && strings.EqualFold(o.RiskStatus, "HIGH_RISK")
+	if isHighRiskPendingPre && o.ShippingFee <= 0 {
+		return nil, apperror.BadRequest("Cash on Delivery requires a delivery fee prepayment for risk verification, which cannot be processed on free-shipping orders. Please pay online with Card (PayHere) or Koko.")
+	}
 	if isCOD && !isHighRiskPendingPre {
 		o.Status = domain.OrderStatusProcessing
 	} else {

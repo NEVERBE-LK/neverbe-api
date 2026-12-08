@@ -487,9 +487,12 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 	spRows, err := r.db.QueryContext(
 		ctx,
 		`SELECT COALESCE(phone,''), COALESCE(email,''), COALESCE(name,''), COALESCE(address,''), COALESCE(reason,'')
-		 FROM spammers WHERE status = 1 AND is_deleted = 0`,
+		 FROM spammers`,
 	)
-	if err == nil {
+	if err != nil {
+		return nil, err
+	}
+	if spRows != nil {
 		defer spRows.Close()
 		for spRows.Next() {
 			var spPhone, spEmail, spName, spAddr, reason string
@@ -537,7 +540,7 @@ func (r *OrderRepository) EvaluateCustomerRisk(ctx context.Context, phone, email
 		ctx,
 		`SELECT ref, status, COALESCE(return_reason,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,''),
 		        COALESCE(customer_email,''), COALESCE(customer_name,''), COALESCE(customer_address,''), COALESCE(shipping_address,''), created_at
-		 FROM orders ORDER BY created_at DESC LIMIT 500`,
+		 FROM orders ORDER BY created_at DESC`,
 	)
 	if err == nil {
 		defer ordRows.Close()

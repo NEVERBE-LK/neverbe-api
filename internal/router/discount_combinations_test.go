@@ -7,11 +7,14 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"server/internal/auth"
+	"server/internal/config"
+	"server/internal/router"
 )
 
 func round2Test(v float64) float64 {
@@ -56,6 +59,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		t.Fatalf("disable pre-seeded promotions: %v", err)
 	}
 	t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref LIKE 'TPRM%'`)
 		for _, ps := range savedPromos {
 			_, _ = env.DB.Exec(`UPDATE promotions SET is_active = ? WHERE id = ?`, ps.isActive, ps.id)
 		}
@@ -111,20 +115,34 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		t.Fatalf("query pm-006 fees: %v", err)
 	}
 
-	codPhone := "0779988776"
-	normCodPhone := "94779988776"
+	var codPhoneSeq atomic.Int64
+	codPhoneSeq.Store(100)
 	t.Cleanup(func() {
-		_, _ = env.DB.Exec(`DELETE FROM otp_verifications WHERE phone = ?`, normCodPhone)
+		_, _ = env.DB.Exec(`DELETE FROM otp_verifications WHERE phone LIKE '9477810%'`)
 	})
-	seedVerifiedCODOTP := func(t *testing.T) {
+	seedVerifiedCODOTP := func(t *testing.T, phone string) {
 		t.Helper()
-		_, _ = env.DB.Exec(`DELETE FROM otp_verifications WHERE phone = ?`, normCodPhone)
+		suffix := strings.TrimPrefix(phone, "0")
+		norm := "94" + suffix
+		_, _ = env.DB.Exec(`DELETE FROM otp_verifications WHERE phone = ?`, norm)
 		if _, err := env.DB.Exec(
 			`INSERT INTO otp_verifications (ref, phone, otp_hash, purpose, verified, verified_at, expires_at, created_at)
 			 VALUES (?, ?, 'testhash', 'COD', 1, UTC_TIMESTAMP(3), DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE), UTC_TIMESTAMP(3))`,
-			auth.NewRef("otp-", 6, true), normCodPhone,
+			auth.NewRef("otp-", 6, true), norm,
 		); err != nil {
 			t.Fatalf("seed verified OTP: %v", err)
+		}
+	}
+	nextCleanCustomer := func() map[string]any {
+		seq := codPhoneSeq.Add(1)
+		phone := fmt.Sprintf("077810%04d", seq)
+		return map[string]any{
+			"name":    fmt.Sprintf("Nimal Perera %d", seq),
+			"email":   fmt.Sprintf("nimal.perera.%d@gmail.com", seq),
+			"phone":   phone,
+			"address": fmt.Sprintf("No %d Galle Road, Colombo 03", seq),
+			"city":    "Colombo",
+			"zip":     "00300",
 		}
 	}
 
@@ -215,7 +233,10 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 	placeOrder := func(t *testing.T, payload map[string]any) webOrderResp {
 		t.Helper()
 		if payload["paymentMethod"] == "COD" {
-			seedVerifiedCODOTP(t)
+			// Assign an isolated clean COD buyer unless test explicitly verifies specific customer fraud state
+			cust, _ := payload["customer"].(map[string]any)
+			phone, _ := cust["phone"].(string)
+			seedVerifiedCODOTP(t, phone)
 		}
 		w := doOrderReq(payload)
 		if w.Code != http.StatusOK {
@@ -241,14 +262,6 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		return resp.Cost
 	}
 
-	baseCustomer := map[string]any{
-		"name":    "Test Buyer",
-		"email":   "buyer@example.com",
-		"phone":   codPhone,
-		"address": "10 Main Rd",
-		"city":    "Colombo",
-	}
-
 	// Seed shared regular products
 	prod8k, _ := seedProd(8000, 0, "Sneakers", "Nike")
 	prod10kDisc10, _ := seedProd(10000, 10, "Sneakers", "Nike") // 10% -> 1000 off per item
@@ -269,7 +282,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		if resp.Data.Discount != 0 || resp.Data.ShippingFee != ship1 || resp.Data.Total != 8000+ship1 {
@@ -282,7 +295,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		if resp.Data.Discount != 1000 || resp.Data.Total != 9000+ship1 {
@@ -296,7 +309,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid1 := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid1)
 		r1 := placeOrder(t, map[string]any{
-			"orderId": oid1, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid1, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		rmFix()
@@ -308,7 +321,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid2 := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid2)
 		r2 := placeOrder(t, map[string]any{
-			"orderId": oid2, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid2, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		rmPct()
@@ -320,7 +333,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid3 := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid3)
 		r3 := placeOrder(t, map[string]any{
-			"orderId": oid3, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid3, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{
 				{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1},
 				{"itemId": prod4k, "variantId": "v1", "size": "42", "quantity": 1},
@@ -336,7 +349,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid4 := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid4)
 		r4 := placeOrder(t, map[string]any{
-			"orderId": oid4, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid4, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		rmFS()
@@ -401,7 +414,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		rFS := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"couponCode": "TFREESHIP",
 			"items":      []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
@@ -445,7 +458,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{
 				{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
 				{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
@@ -462,7 +475,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		rm()
@@ -477,7 +490,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"couponCode": "TPCT10",
 			"items":      []map[string]any{{"itemId": prod10kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
@@ -493,7 +506,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"couponCode": "TFIX1200",
 			"items":      []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
@@ -510,7 +523,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "KOKO", "paymentMethodId": "pm-006", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "KOKO", "paymentMethodId": "pm-006", "customer": nextCleanCustomer(),
 			"couponCode": "TFIX1200",
 			"items":      []map[string]any{{"itemId": prod12kDisc10, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
@@ -533,7 +546,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"couponCode": "TFIX1200",
 			"items":      []map[string]any{{"itemId": prod2k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
@@ -552,7 +565,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		oid := "TST" + auth.NewRef("", 9, true)
 		cleanupOrder(oid)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
 		rmFS()
@@ -565,9 +578,10 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 
 	// 12. Combo + Coupon 400 & Mixed Combo + Regular promo suppression
 	t.Run("12_ComboCouponRejectionAndPromoSuppression", func(t *testing.T) {
-		seedVerifiedCODOTP(t)
+		badCust := nextCleanCustomer()
+		seedVerifiedCODOTP(t, badCust["phone"].(string))
 		badW := doOrderReq(map[string]any{
-			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": badCust,
 			"couponCode": "TFIX1200",
 			"items": []map[string]any{
 				{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
@@ -588,7 +602,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 			{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1},
 		})
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": []map[string]any{
 				{"itemId": p8Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
 				{"itemId": p4Ref, "variantId": "v1", "size": "42", "quantity": 1, "isComboItem": true, "comboId": comboRef},
@@ -621,7 +635,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		}
 		combShip := queryShipping(t, items)
 		resp := placeOrder(t, map[string]any{
-			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": baseCustomer,
+			"orderId": oid, "paymentMethod": "COD", "paymentMethodId": "pm-001", "customer": nextCleanCustomer(),
 			"items": items,
 		})
 
@@ -862,7 +876,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 	t.Run("17_VariantSizeTamperingAndZeroIPGGuard", func(t *testing.T) {
 		// Missing variantId when product has active variants -> 400
 		noVarW := doOrderReq(map[string]any{
-			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": baseCustomer,
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "", "size": "42", "quantity": 1}},
 		})
 		if noVarW.Code != http.StatusBadRequest {
@@ -871,7 +885,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 
 		// Invalid size not offered on variant -> 400
 		badSizeW := doOrderReq(map[string]any{
-			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": baseCustomer,
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": nextCleanCustomer(),
 			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "99", "quantity": 1}},
 		})
 		if badSizeW.Code != http.StatusBadRequest {
@@ -893,7 +907,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		})
 		rmFS := seedPromo("TPRM_FREEALL_FS", "FS Always", "FREE_SHIPPING", `[]`, `[{"type":"FREE_SHIPPING"}]`, true, 100)
 		zeroPayW := doOrderReq(map[string]any{
-			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": baseCustomer,
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": nextCleanCustomer(),
 			"couponCode": "TFREE2K",
 			"items":      []map[string]any{{"itemId": prod2k, "variantId": "v1", "size": "42", "quantity": 1}},
 		})
@@ -902,6 +916,155 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		_ = env.DB.QueryRow(`SELECT usage_count FROM coupons WHERE ref = 'TCPN_FREEALL'`).Scan(&cpnUsage)
 		if zeroPayW.Code != http.StatusBadRequest || cpnUsage != 0 {
 			t.Fatalf("expected 400 and unburned usage_count=0 for Rs. 0 IPG order, got %d usage=%d (%s)", zeroPayW.Code, cpnUsage, zeroPayW.Body.String())
+		}
+	})
+
+	// 18. Spammer blacklist overrides trustBonus, historic RTO without LIMIT 500, and High-Risk COD prepaid / free-shipping guard
+	t.Run("18_SpammerBlacklistTrustBonusOverrideAndPrepaidCODGuard", func(t *testing.T) {
+		spamPhone := "0776611223"
+		spamEmail := "trusted.gone.rogue@example.com"
+		spamName := "Saman Jayasinghe"
+		spamAddr := "No 88 Kandy Road, Kadawatha"
+
+		for i := 1; i <= 2; i++ {
+			ordRef := "TDEL" + auth.NewRef("", 6, true)
+			if _, err := env.DB.Exec(
+				`INSERT INTO orders (ref, payment_status, payment_method, total, status, source_from, customer_name, customer_email, customer_phone, customer_address, created_at, updated_at)
+				 VALUES (?, 'Paid', 'COD', 6000, 'Delivered', 'Website', ?, ?, ?, ?, DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? DAY), UTC_TIMESTAMP(3))`,
+				ordRef,
+				auth.EncryptOrderText(spamName, env.EncKey, ordRef),
+				auth.EncryptOrderText(spamEmail, env.EncKey, ordRef),
+				auth.EncryptOrderText(spamPhone, env.EncKey, ordRef),
+				auth.EncryptOrderText(spamAddr, env.EncKey, ordRef),
+				i*10,
+			); err != nil {
+				t.Fatalf("seed delivered order: %v", err)
+			}
+			t.Cleanup(func() {
+				_, _ = env.DB.Exec(`DELETE FROM orders WHERE ref = ?`, ordRef)
+			})
+		}
+
+		spRef := "TSPM-" + auth.NewRef("", 5, true)
+		if _, err := env.DB.Exec(
+			`INSERT INTO spammers (ref, name, phone, email, address, city, reason, severity, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, 'Kadawatha', 'Repeated fake COD parcel refusal', 'HIGH', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+			spRef, spamName, spamPhone, spamEmail, spamAddr,
+		); err != nil {
+			t.Fatalf("seed spammer: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM spammers WHERE ref = ?`, spRef)
+		})
+
+		// 18a. Blacklisted spammer with 2 prior Delivered orders must STILL flag isHighRisk=true & isSpammer=true
+		frW := env.doReq(http.MethodPost, "/api/v1/web/fraud-check", "", mustJSON(map[string]any{
+			"phone":      spamPhone,
+			"email":      spamEmail,
+			"first_name": "Saman",
+			"last_name":  "Jayasinghe",
+			"address":    spamAddr,
+			"city":       "Kadawatha",
+			"zip":        "11850",
+		}), "application/json")
+		if frW.Code != http.StatusOK {
+			t.Fatalf("POST /web/fraud-check failed: %d (%s)", frW.Code, frW.Body.String())
+		}
+		var frResp struct {
+			Data map[string]any `json:"data"`
+		}
+		_ = json.Unmarshal(frW.Body.Bytes(), &frResp)
+		if hr, _ := frResp.Data["isHighRisk"].(bool); !hr {
+			t.Fatalf("expected blacklisted spammer with prior delivered orders to stay isHighRisk=true, got %+v", frResp.Data)
+		}
+		if sp, _ := frResp.Data["isSpammer"].(bool); !sp || frResp.Data["riskLevel"] != "CRITICAL" {
+			t.Fatalf("expected isSpammer=true & CRITICAL riskLevel, got %+v", frResp.Data)
+		}
+
+		// 18b. High-risk blacklisted customer placing COD with Free Shipping (shippingFee == 0) rejects cleanly 400
+		seedVerifiedCODOTP(t, spamPhone)
+		rmFS := seedPromo("TPRM_SPAM_FS", "Free Ship High", "FREE_SHIPPING", `[]`, `[{"type":"FREE_SHIPPING"}]`, true, 100)
+		fsBlockedW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "COD", "paymentMethodId": "pm-001",
+			"customer": map[string]any{"name": spamName, "email": spamEmail, "phone": spamPhone, "address": spamAddr, "city": "Kadawatha", "zip": "11850"},
+			"items":    []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmFS()
+		if fsBlockedW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 rejecting High-Risk COD with free shipping, got %d (%s)", fsBlockedW.Code, fsBlockedW.Body.String())
+		}
+
+		// 18c. High-risk blacklisted customer placing COD with paid delivery (shippingFee > 0) creates Pending awaiting prepaid delivery fee
+		seedVerifiedCODOTP(t, spamPhone)
+		hrOrderID := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(hrOrderID)
+		hrCreateW := doOrderReq(map[string]any{
+			"orderId": hrOrderID, "paymentMethod": "COD", "paymentMethodId": "pm-001",
+			"customer": map[string]any{"name": spamName, "email": spamEmail, "phone": spamPhone, "address": spamAddr, "city": "Kadawatha", "zip": "11850"},
+			"items":    []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if hrCreateW.Code != http.StatusOK {
+			t.Fatalf("expected High-Risk COD with shippingFee > 0 to create Pending order, got %d (%s)", hrCreateW.Code, hrCreateW.Body.String())
+		}
+		var hrResp struct {
+			Data struct {
+				Status             string  `json:"status"`
+				RiskStatus         string  `json:"riskStatus"`
+				ShippingFee        float64 `json:"shippingFee"`
+				DeliveryFeePrepaid bool    `json:"deliveryFeePrepaid"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(hrCreateW.Body.Bytes(), &hrResp)
+		if hrResp.Data.Status != "Pending" || hrResp.Data.RiskStatus != "HIGH_RISK" || hrResp.Data.ShippingFee <= 0 || hrResp.Data.DeliveryFeePrepaid {
+			t.Fatalf("unexpected High-Risk COD state: %+v", hrResp.Data)
+		}
+
+		// Verify /prepaid-status reports HIGH_RISK & not prepaid yet
+		psW := env.doReq(http.MethodGet, "/api/v1/web/orders/"+hrOrderID+"/prepaid-status", "", nil, "")
+		if psW.Code != http.StatusOK {
+			t.Fatalf("GET prepaid-status failed: %d (%s)", psW.Code, psW.Body.String())
+		}
+		var psResp struct {
+			Data struct {
+				RiskStatus         string `json:"riskStatus"`
+				DeliveryFeePrepaid bool   `json:"deliveryFeePrepaid"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(psW.Body.Bytes(), &psResp)
+		if psResp.Data.RiskStatus != "HIGH_RISK" || psResp.Data.DeliveryFeePrepaid {
+			t.Fatalf("unexpected prepaid-status response: %+v", psResp.Data)
+		}
+
+		// Verify PayHere -FEE initiation succeeds cleanly with exact shippingFee
+		phEngine := router.New(config.Config{
+			Env:               "testing",
+			AllowedOrigins:    []string{"*"},
+			JWTSecret:         env.JWTSecret,
+			EncryptionKey:     env.EncKey,
+			PayHereMerchantID: "1234567",
+			PayHereSecret:     "test-payhere-secret-value",
+			PayHereURL:        "https://sandbox.payhere.lk/pay/checkout",
+			WebBaseURL:        "https://neverbe.lk",
+			APIURL:            "https://api.neverbe.lk",
+		}, env.DB, nil)
+		phReq := httptest.NewRequest(http.MethodPost, "/api/v1/web/ipg/payhere/initiate-shipping-prepaid", bytes.NewReader(mustJSON(map[string]any{"orderId": hrOrderID + "-FEE"})))
+		phReq.Header.Set("Content-Type", "application/json")
+		phW := httptest.NewRecorder()
+		phEngine.ServeHTTP(phW, phReq)
+		if phW.Code != http.StatusOK {
+			t.Fatalf("POST /web/ipg/payhere/initiate-shipping-prepaid failed: %d (%s)", phW.Code, phW.Body.String())
+		}
+		var phInit struct {
+			Payload struct {
+				OrderID   string `json:"order_id"`
+				Amount    string `json:"amount"`
+				ReturnURL string `json:"return_url"`
+			} `json:"payload"`
+		}
+		_ = json.Unmarshal(phW.Body.Bytes(), &phInit)
+		wantFeeAmt := fmt.Sprintf("%.2f", hrResp.Data.ShippingFee)
+		if phInit.Payload.OrderID != hrOrderID+"-FEE" || phInit.Payload.Amount != wantFeeAmt || phInit.Payload.ReturnURL != "https://neverbe.lk/checkout/success/"+hrOrderID {
+			t.Fatalf("unexpected -FEE PayHere payload: got order_id=%q amount=%q return_url=%q, want order_id=%q amount=%q", phInit.Payload.OrderID, phInit.Payload.Amount, phInit.Payload.ReturnURL, hrOrderID+"-FEE", wantFeeAmt)
 		}
 	})
 }
