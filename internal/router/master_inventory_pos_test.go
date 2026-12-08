@@ -401,6 +401,26 @@ func TestPOSCartOrdersExchangesAndPettyCash(t *testing.T) {
 	if ebW.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when phone is omitted on ebill, got %d (%s)", ebW.Code, ebW.Body.String())
 	}
+
+	// 4. eBill SMS sends canonical apex URL without www/duplicated domain
+	env.t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM notifications_sent WHERE order_ref = ?`, orderRef)
+	})
+	ebOK := env.authedJSON(http.MethodPost, "/api/v1/pos/ebill", map[string]string{
+		"orderId": orderRef,
+		"phone":   "0771234567",
+	})
+	if ebOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on POS ebill send, got %d (%s)", ebOK.Code, ebOK.Body.String())
+	}
+	var smsContent string
+	if err := env.DB.QueryRow(`SELECT content FROM notifications_sent WHERE order_ref = ? AND type = 'EBILL_SMS' LIMIT 1`, orderRef).Scan(&smsContent); err != nil {
+		t.Fatalf("read EBILL_SMS notification failed: %v", err)
+	}
+	wantURL := "https://neverbe.lk/ebill/" + orderRef
+	if !strings.Contains(smsContent, wantURL) || strings.Contains(smsContent, "www.neverbe.lk") || strings.Contains(smsContent, "neverbe.lk/neverbe.lk") {
+		t.Fatalf("unexpected eBill SMS content %q (expected canonical %q)", smsContent, wantURL)
+	}
 }
 
 func TestMixedNegativeAndPositiveSizeStockIsInStock(t *testing.T) {

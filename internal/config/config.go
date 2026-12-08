@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -130,11 +131,43 @@ func Load() Config {
 		GooglePlacesAPIKey: strings.TrimSpace(os.Getenv("GOOGLE_PLACES_API_KEY")),
 		RecaptchaSecretKey: strings.TrimSpace(os.Getenv("RECAPTCHA_SECRET_KEY")),
 		EncryptionKey:      strings.TrimSpace(os.Getenv("ENCRYPTION_KEY")),
-		WebBaseURL:         strings.TrimRight(getEnv("WEB_BASE_URL", "https://neverbe.lk"), "/"),
+		WebBaseURL:         NormalizeWebBaseURL(getEnv("WEB_BASE_URL", "https://neverbe.lk")),
 		ERPBaseURL:         strings.TrimRight(getEnv("ERP_BASE_URL", "https://erp.neverbe.lk"), "/"),
 		POSBaseURL:         strings.TrimRight(getEnv("POS_BASE_URL", "https://pos.neverbe.lk"), "/"),
 		APIURL:             strings.TrimRight(getEnv("API_URL", "https://api.neverbe.lk"), "/"),
 	}
+}
+
+// NormalizeWebBaseURL canonicalizes storefront base URLs to the apex origin (https://neverbe.lk)
+// without trailing slashes so generated eBill links avoid misconfigured www redirects.
+func NormalizeWebBaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "https://neverbe.lk"
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "https://" + strings.TrimLeft(trimmed, "/")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "https://neverbe.lk"
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	if u.Scheme == "" {
+		u.Scheme = "https"
+	}
+	u.Host = strings.ToLower(u.Host)
+	if u.Host == "www.neverbe.lk" {
+		u.Host = "neverbe.lk"
+	}
+	cleanedPath := strings.TrimRight(u.Path, "/")
+	if cleanedPath == "/neverbe.lk" || strings.HasPrefix(cleanedPath, "/neverbe.lk/") {
+		cleanedPath = strings.TrimPrefix(cleanedPath, "/neverbe.lk")
+	}
+	u.Path = strings.TrimRight(cleanedPath, "/")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
 }
 
 func firstNonEmptyEnv(primary, secondary, fallback string) string {

@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"net/url"
 	"regexp"
 	"server/internal/apperror"
 	"server/internal/config"
@@ -48,11 +49,14 @@ func (m *MessagingService) Config() config.Config {
 }
 
 func (m *MessagingService) webBaseURL() string {
-	base := strings.TrimRight(strings.TrimSpace(m.cfg.WebBaseURL), "/")
-	if base == "" {
-		return "https://neverbe.lk"
+	if m == nil {
+		return config.NormalizeWebBaseURL("")
 	}
-	return base
+	return config.NormalizeWebBaseURL(m.cfg.WebBaseURL)
+}
+
+func (m *MessagingService) ebillURL(orderID string) string {
+	return m.webBaseURL() + "/ebill/" + url.PathEscape(strings.TrimSpace(orderID))
 }
 
 var nonDigitRegexp = regexp.MustCompile(`\D+`)

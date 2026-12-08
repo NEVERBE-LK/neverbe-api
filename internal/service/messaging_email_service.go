@@ -481,7 +481,7 @@ func (m *MessagingService) RenderOrderConfirmationEmail(o domain.Order) (string,
 		ShippingPhone:   shipPhone,
 		PaymentMethod:   firstNonEmpty(o.PaymentMethod, "Online / Cash"),
 		PaymentStatus:   firstNonEmpty(o.PaymentStatus, "Pending"),
-		ReceiptURL:      baseURL + "/ebill/" + url.PathEscape(o.OrderID),
+		ReceiptURL:      m.ebillURL(o.OrderID),
 		HelpURL:         baseURL + "/contact",
 		ReturnsURL:      baseURL + "/policies/shipping-return-policy",
 	}
@@ -521,7 +521,7 @@ func (m *MessagingService) RenderOrderStatusEmail(o domain.Order, newStatus stri
 	headline := "Order Update"
 	badgeTone := "warning"
 	message := fmt.Sprintf("Your order #%s status has been updated to %s.", orderID, statusUpper)
-	actionURL := baseURL + "/ebill/" + url.PathEscape(o.OrderID)
+	actionURL := m.ebillURL(o.OrderID)
 	actionLabel := "View Order Receipt"
 	extraLabel := ""
 	extraValue := ""
@@ -614,7 +614,7 @@ func (m *MessagingService) RenderCreditNoteEmail(o domain.Order, cn domain.Credi
 		RefundMethod: formatRefundMethodLabel(cn.RefundMethod),
 		ReferenceNo:  strings.TrimSpace(cn.ReferenceNo),
 		Reason:       strings.TrimSpace(cn.Reason),
-		ReceiptURL:   baseURL + "/ebill/" + url.PathEscape(o.OrderID),
+		ReceiptURL:   m.ebillURL(o.OrderID),
 		HelpURL:      baseURL + "/contact",
 		ReturnsURL:   baseURL + "/policies/shipping-return-policy",
 	}
@@ -674,7 +674,7 @@ func (m *MessagingService) RenderExchangeEmail(o domain.Order, ex domain.Exchang
 		SettlementLabel:  settleLabel,
 		SettlementAmount: settleAmt,
 		CreditNoteID:     cnID,
-		ReceiptURL:       baseURL + "/ebill/" + url.PathEscape(o.OrderID),
+		ReceiptURL:       m.ebillURL(o.OrderID),
 		HelpURL:          baseURL + "/contact",
 		ReturnsURL:       baseURL + "/policies/shipping-return-policy",
 	}

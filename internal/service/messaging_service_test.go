@@ -168,6 +168,15 @@ func TestCentralizedEnglishSMSBuilders(t *testing.T) {
 	if !strings.Contains(ebillSMS, "https://neverbe.lk/ebill/261204663854") {
 		t.Fatalf("unexpected ebillSMS: %s", ebillSMS)
 	}
+
+	wwwMsg := NewMessagingService(config.Config{WebBaseURL: "https://www.neverbe.lk"}, nil)
+	if got := wwwMsg.ebillURL("261208156716"); got != "https://neverbe.lk/ebill/261208156716" {
+		t.Fatalf("expected canonical apex ebillURL, got %s", got)
+	}
+	var nilMsg *MessagingService
+	if got := nilMsg.ebillURL("261208156716"); got != "https://neverbe.lk/ebill/261208156716" {
+		t.Fatalf("expected nil receiver fallback ebillURL, got %s", got)
+	}
 }
 
 func TestCentralizedEnglishEmailRenderers(t *testing.T) {

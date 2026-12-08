@@ -97,3 +97,23 @@ func TestValidateProductionSecretsFailFast(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeWebBaseURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: "https://neverbe.lk"},
+		{in: "https://neverbe.lk/", want: "https://neverbe.lk"},
+		{in: "https://www.neverbe.lk", want: "https://neverbe.lk"},
+		{in: "https://WWW.NEVERBE.LK/", want: "https://neverbe.lk"},
+		{in: "neverbe.lk", want: "https://neverbe.lk"},
+		{in: "https://neverbe.lk/neverbe.lk", want: "https://neverbe.lk"},
+		{in: "http://localhost:3000/", want: "http://localhost:3000"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeWebBaseURL(tc.in); got != tc.want {
+			t.Fatalf("NormalizeWebBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

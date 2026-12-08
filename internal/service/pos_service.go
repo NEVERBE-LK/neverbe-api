@@ -594,7 +594,7 @@ func (s *POSService) dispatchPOSExchangeSMS(orderRef string, ex domain.ExchangeR
 	if phone == "" {
 		return
 	}
-	ebillURL := strings.TrimRight(s.msg.webBaseURL(), "/") + "/ebill/" + order.OrderID
+	ebillURL := s.msg.ebillURL(order.OrderID)
 	body := BuildExchangeSMS(*order, ex, cn, ebillURL)
 	msgHash := sha256Hex("EXCHANGE_SMS|" + ex.ID + "|" + phone)
 	dedupeKey := repository.NotificationDedupeKey("EXCHANGE_SMS", order.OrderID, ex.ID, phone)
@@ -757,11 +757,7 @@ func (s *POSService) SendEBillSMS(ctx context.Context, orderID, phone string) er
 		return apperror.Internal("Failed to look up order for e-Bill", err)
 	}
 
-	webBase := "https://neverbe.lk"
-	if s.msg != nil && s.msg.Config().WebBaseURL != "" {
-		webBase = s.msg.Config().WebBaseURL
-	}
-	ebillURL := strings.TrimRight(webBase, "/") + "/ebill/" + order.OrderID
+	ebillURL := s.msg.ebillURL(order.OrderID)
 	body := BuildEBillSMS(*order, ebillURL)
 
 	hashSum := sha256.Sum256([]byte(order.OrderID + ":" + normPhone))

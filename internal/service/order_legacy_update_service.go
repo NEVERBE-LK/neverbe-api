@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"net/url"
 	"server/internal/apperror"
 	"server/internal/domain"
 	"server/internal/repository"
@@ -348,7 +347,7 @@ func (s *OrderService) dispatchExchangeNotification(orderRef string, ex domain.E
 		return
 	}
 
-	ebillURL := strings.TrimRight(s.msg.webBaseURL(), "/") + "/ebill/" + url.PathEscape(order.OrderID)
+	ebillURL := s.msg.ebillURL(order.OrderID)
 	if email := strings.TrimSpace(order.Customer.Email); email != "" {
 		subject, html, renderErr := s.msg.RenderExchangeEmail(*order, ex, cn)
 		if renderErr == nil {
