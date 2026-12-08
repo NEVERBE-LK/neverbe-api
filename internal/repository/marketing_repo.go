@@ -570,11 +570,11 @@ func (r *MarketingRepository) SoftDeleteCoupon(ctx context.Context, ref string) 
 }
 
 func (r *MarketingRepository) CountCouponUsageByIdentifier(ctx context.Context, couponRef, identifier string) (int, error) {
-	return countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, couponRef, identifier, identifier, identifier)
+	return countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, "", couponRef, identifier, identifier, identifier)
 }
 
 func (r *MarketingRepository) CountCouponUsageForCustomer(ctx context.Context, couponRef, userID, email, phone string) (int, error) {
-	return countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, couponRef, userID, email, phone)
+	return countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, "", couponRef, userID, email, phone)
 }
 
 func isTrackableUserRef(uid string) bool {
@@ -591,7 +591,7 @@ func firstNonEmptyRepo(values ...string) string {
 	return ""
 }
 
-func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKey, couponRef, userID, email, phone string) (int, error) {
+func countCouponUsageForCustomerDB(ctx context.Context, q database.Querier, encryptionKey, excludeOrderRef, couponRef, userID, email, phone string) (int, error) {
 	uid := strings.TrimSpace(userID)
 	targetEmail := auth.CanonicalEmail(email)
 	targetPhone := auth.NormalizePhoneLast9(phone)
@@ -615,7 +615,7 @@ func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKe
 		identCandidates = append(identCandidates, rawPhone)
 	}
 	for _, ident := range identCandidates {
-		rows, err := db.QueryContext(
+		rows, err := q.QueryContext(
 			ctx,
 			`SELECT COALESCE(NULLIF(cu.order_ref, ''), cu.ref)
 			 FROM coupon_usage cu
@@ -640,14 +640,15 @@ func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKe
 	// 2. Check active orders that redeemed this coupon using blind-index digests when present,
 	// falling back to AES decryption only on unbackfilled rows where hash columns are still NULL.
 	if isTrackableUserRef(uid) || targetEmail != "" || targetPhone != "" {
-		rows, err := db.QueryContext(
+		rows, err := q.QueryContext(
 			ctx,
 			`SELECT ref, COALESCE(user_ref,''),
 			        COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,''),
 			        customer_email_hash, customer_phone_hash, shipping_phone_hash
 			 FROM orders
-			 WHERE applied_coupon_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded')`,
-			couponRef,
+			 WHERE applied_coupon_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded')
+			   AND (? = '' OR ref <> ?)`,
+			couponRef, excludeOrderRef, excludeOrderRef,
 		)
 		if err != nil {
 			return 0, err
@@ -693,17 +694,17 @@ func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKe
 }
 
 func (r *MarketingRepository) HasPriorOrder(ctx context.Context, userID, email, phone string) (bool, error) {
-	return hasPriorOrderDB(ctx, r.db, r.encryptionKey, userID, email, phone)
+	return hasPriorOrderDB(ctx, r.db, r.encryptionKey, "", userID, email, phone)
 }
 
-func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, email, phone string) (bool, error) {
+func hasPriorOrderDB(ctx context.Context, q database.Querier, encryptionKey, excludeOrderRef, userID, email, phone string) (bool, error) {
 	uid := strings.TrimSpace(userID)
 	if isTrackableUserRef(uid) {
 		var exists int
-		err := db.QueryRowContext(
+		err := q.QueryRowContext(
 			ctx,
-			`SELECT 1 FROM orders WHERE user_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
-			uid,
+			`SELECT 1 FROM orders WHERE user_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded') AND (? = '' OR ref <> ?) LIMIT 1`,
+			uid, excludeOrderRef, excludeOrderRef,
 		).Scan(&exists)
 		if err == nil {
 			return true, nil
@@ -722,10 +723,10 @@ func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, ema
 	// 1. O(1) indexed HMAC-SHA256 blind-index lookups.
 	if emailHash := auth.OrderBlindIndex("email", targetEmail, encryptionKey); emailHash != "" {
 		var exists int
-		err := db.QueryRowContext(
+		err := q.QueryRowContext(
 			ctx,
-			`SELECT 1 FROM orders WHERE customer_email_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
-			emailHash,
+			`SELECT 1 FROM orders WHERE customer_email_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') AND (? = '' OR ref <> ?) LIMIT 1`,
+			emailHash, excludeOrderRef, excludeOrderRef,
 		).Scan(&exists)
 		if err == nil {
 			return true, nil
@@ -735,12 +736,12 @@ func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, ema
 		}
 	}
 	if phoneHash := auth.OrderBlindIndex("phone", targetPhone, encryptionKey); phoneHash != "" {
-		for _, q := range []string{
-			`SELECT 1 FROM orders WHERE customer_phone_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
-			`SELECT 1 FROM orders WHERE shipping_phone_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') LIMIT 1`,
+		for _, qry := range []string{
+			`SELECT 1 FROM orders WHERE customer_phone_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') AND (? = '' OR ref <> ?) LIMIT 1`,
+			`SELECT 1 FROM orders WHERE shipping_phone_hash = ? AND LOWER(status) NOT IN ('cancelled','refunded') AND (? = '' OR ref <> ?) LIMIT 1`,
 		} {
 			var exists int
-			err := db.QueryRowContext(ctx, q, phoneHash).Scan(&exists)
+			err := q.QueryRowContext(ctx, qry, phoneHash, excludeOrderRef, excludeOrderRef).Scan(&exists)
 			if err == nil {
 				return true, nil
 			}
@@ -752,7 +753,7 @@ func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, ema
 
 	// 2. Bounded fallback strictly for legacy/unbackfilled rows where hash columns remain NULL
 	// (each UNION ALL branch hits a single-column index on NULL -> 0 rows after backfill).
-	rows, err := db.QueryContext(
+	rows, err := q.QueryContext(
 		ctx,
 		`SELECT DISTINCT id, ref, COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,'')
 		 FROM (
@@ -764,7 +765,9 @@ func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, ema
 		     UNION ALL
 		     SELECT id, ref, customer_email, customer_phone, shipping_phone
 		     FROM orders WHERE shipping_phone_hash IS NULL AND LOWER(status) NOT IN ('cancelled','refunded')
-		 ) unhashed`,
+		 ) unhashed
+		 WHERE (? = '' OR ref <> ?)`,
+		excludeOrderRef, excludeOrderRef,
 	)
 	if err != nil {
 		return false, err

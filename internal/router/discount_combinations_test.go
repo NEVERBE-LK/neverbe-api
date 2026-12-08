@@ -819,16 +819,21 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 			}(i)
 		}
 		wg.Wait()
+		var promoUsage, awardedOrders int
+		_ = env.DB.QueryRow(`SELECT usage_count FROM promotions WHERE ref = 'TPRM_RACE1'`).Scan(&promoUsage)
+		_ = env.DB.QueryRow(
+			`SELECT COUNT(*) FROM orders WHERE ref IN (?, ?, ?, ?, ?) AND COALESCE(CAST(applied_promotion_refs AS CHAR), '') LIKE '%TPRM_RACE1%'`,
+			promoRaceIDs[0], promoRaceIDs[1], promoRaceIDs[2], promoRaceIDs[3], promoRaceIDs[4],
+		).Scan(&awardedOrders)
 		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref = 'TPRM_RACE1'`)
 
-		pOK := 0
 		for _, c := range pCodes {
-			if c == http.StatusOK {
-				pOK++
+			if c != http.StatusOK && c != http.StatusConflict {
+				t.Fatalf("unexpected non-200/409 status during concurrent promo race: codes=%v", pCodes)
 			}
 		}
-		if pOK != 1 {
-			t.Fatalf("concurrent promo usage_limit race failed: expected exactly 1 winner (no 500s), got pOK=%d codes=%v", pOK, pCodes)
+		if promoUsage != 1 || awardedOrders != 1 {
+			t.Fatalf("concurrent promo usage_limit race failed: usage_count=%d awardedOrders=%d codes=%v", promoUsage, awardedOrders, pCodes)
 		}
 	})
 

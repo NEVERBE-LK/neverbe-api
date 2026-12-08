@@ -3,10 +3,12 @@ package repository
 import (
 	"database/sql"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
 	"server/internal/auth"
+	"server/internal/domain"
 )
 
 func formatTime(t sql.NullTime) string {
@@ -133,4 +135,24 @@ func orderContactBlindHashes(encryptionKey, email, phone, shipPhone string) (ema
 	return auth.OrderEmailBlindIndex(email, encryptionKey),
 		auth.OrderPhoneBlindIndex(phone, encryptionKey),
 		auth.OrderPhoneBlindIndex(shipPhone, encryptionKey)
+}
+
+// sortOrderItemIndices returns item indices sorted deterministically by (ItemID, VariantID, Size)
+// so concurrent transactions always acquire product/inventory row locks in a consistent order.
+func sortOrderItemIndices(items []domain.OrderItem) []int {
+	indices := make([]int, len(items))
+	for i := range items {
+		indices[i] = i
+	}
+	sort.Slice(indices, func(i, j int) bool {
+		a, b := items[indices[i]], items[indices[j]]
+		if a.ItemID != b.ItemID {
+			return a.ItemID < b.ItemID
+		}
+		if a.VariantID != b.VariantID {
+			return a.VariantID < b.VariantID
+		}
+		return a.Size < b.Size
+	})
+	return indices
 }

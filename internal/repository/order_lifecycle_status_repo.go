@@ -27,8 +27,8 @@ func (r *OrderRepository) CreateManualOrderTx(ctx context.Context, o domain.Orde
 			}
 		}
 
-		// Deduct inventory & populate buying price
-		for idx := range o.Items {
+		// Deduct inventory in deterministic item order & populate buying price
+		for _, idx := range sortOrderItemIndices(o.Items) {
 			it := &o.Items[idx]
 			if it.BuyingPrice == 0 && it.ItemID != "" {
 				_ = tx.QueryRowContext(ctx, `SELECT buying_price FROM products WHERE ref = ? LIMIT 1`, it.ItemID).Scan(&it.BuyingPrice)

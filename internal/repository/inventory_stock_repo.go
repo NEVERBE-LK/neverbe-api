@@ -22,12 +22,13 @@ func NewInventoryRepository(db *sql.DB) *InventoryRepository {
 
 // ==================== Atomic Stock Helpers (usable inside *sql.Tx) ====================
 
-func resolveProductAndStockIDs(ctx context.Context, q database.Querier, productRef, stockRef string) (uint64, uint64, error) {
+func resolveProductAndStockIDsForUpdate(ctx context.Context, tx *sql.Tx, productRef, stockRef string) (uint64, uint64, error) {
 	var prodID, stockID uint64
-	if err := q.QueryRowContext(ctx, `SELECT id FROM products WHERE ref = ? AND is_deleted = 0 LIMIT 1`, productRef).Scan(&prodID); err != nil {
+	// Lock the parent product row first so concurrent stock_inventory gap inserts serialize safely without InnoDB deadlocks.
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM products WHERE ref = ? AND is_deleted = 0 LIMIT 1 FOR UPDATE`, productRef).Scan(&prodID); err != nil {
 		return 0, 0, err
 	}
-	if err := q.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND is_deleted = 0 LIMIT 1`, stockRef).Scan(&stockID); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM stocks WHERE ref = ? AND is_deleted = 0 LIMIT 1`, stockRef).Scan(&stockID); err != nil {
 		return 0, 0, err
 	}
 	return prodID, stockID, nil
@@ -35,7 +36,7 @@ func resolveProductAndStockIDs(ctx context.Context, q database.Querier, productR
 
 // UpsertStockDeltaTx adds (positive) delta to stock_inventory (creating the row if absent) and recalculates product total_stock.
 func UpsertStockDeltaTx(ctx context.Context, tx *sql.Tx, productRef, variantRef, size, stockRef string, delta int) error {
-	prodID, stockID, err := resolveProductAndStockIDs(ctx, tx, productRef, stockRef)
+	prodID, stockID, err := resolveProductAndStockIDsForUpdate(ctx, tx, productRef, stockRef)
 	if err != nil {
 		return err
 	}
@@ -77,7 +78,7 @@ func UpsertStockDeltaTx(ctx context.Context, tx *sql.Tx, productRef, variantRef,
 
 // DeductStockTx subtracts qty from stock_inventory (allowing minus stock if missing/low) and recalculates product total_stock.
 func DeductStockTx(ctx context.Context, tx *sql.Tx, productRef, variantRef, size, stockRef string, qty int) (bool, error) {
-	prodID, stockID, err := resolveProductAndStockIDs(ctx, tx, productRef, stockRef)
+	prodID, stockID, err := resolveProductAndStockIDsForUpdate(ctx, tx, productRef, stockRef)
 	if err != nil {
 		return false, err
 	}
@@ -123,7 +124,7 @@ func DeductStockTx(ctx context.Context, tx *sql.Tx, productRef, variantRef, size
 
 // RestoreStockTx restores qty back into stock_inventory, capping at 0 when reversing a zero/minus-stock item.
 func RestoreStockTx(ctx context.Context, tx *sql.Tx, productRef, variantRef, size, stockRef string, qty int, capAtZero bool) error {
-	prodID, stockID, err := resolveProductAndStockIDs(ctx, tx, productRef, stockRef)
+	prodID, stockID, err := resolveProductAndStockIDsForUpdate(ctx, tx, productRef, stockRef)
 	if err != nil {
 		return err
 	}
@@ -330,7 +331,7 @@ func (r *InventoryRepository) ListInventoryByProductAndStock(ctx context.Context
 func (r *InventoryRepository) SetInventoryQuantity(ctx context.Context, productRef, variantRef, size, stockRef string, qty int) (*domain.InventoryItem, error) {
 	var savedRef string
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
-		prodID, stockID, err := resolveProductAndStockIDs(ctx, tx, productRef, stockRef)
+		prodID, stockID, err := resolveProductAndStockIDsForUpdate(ctx, tx, productRef, stockRef)
 		if err != nil {
 			return err
 		}

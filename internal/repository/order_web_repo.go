@@ -151,8 +151,8 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			return fmt.Errorf("active online stock location not found")
 		}
 
-		// Deduct inventory & enrich buying price per item
-		for idx := range o.Items {
+		// Deduct inventory in deterministic item order & enrich buying price per item
+		for _, idx := range sortOrderItemIndices(o.Items) {
 			it := &o.Items[idx]
 			if it.BuyingPrice == 0 && it.ItemID != "" {
 				_ = tx.QueryRowContext(ctx, `SELECT buying_price FROM products WHERE ref = ? LIMIT 1`, it.ItemID).Scan(&it.BuyingPrice)
@@ -313,10 +313,10 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 			}
 			chkUser := firstNonEmptyRepo(uRef, custTrackingID)
 
-			// Re-verify per-customer limits against committed DB state AFTER acquiring the coupon row lock,
-			// blocking concurrent race conditions and incognito/guest-ID rotation.
+			// Re-verify per-customer limits against DB state AFTER acquiring the coupon row lock,
+			// reusing the active transaction so concurrent checkouts never exhaust the connection pool.
 			if firstOrderOnly && (isTrackableUserRef(chkUser) || plainEmail != "" || plainPhone != "") {
-				hasPrior, err := hasPriorOrderDB(ctx, r.db, r.encryptionKey, chkUser, plainEmail, plainPhone)
+				hasPrior, err := hasPriorOrderDB(ctx, tx, r.encryptionKey, o.OrderID, chkUser, plainEmail, plainPhone)
 				if err != nil {
 					return err
 				}
@@ -325,7 +325,7 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 				}
 			}
 			if perUserLimit.Valid && perUserLimit.Int64 > 0 {
-				cnt, err := countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, o.AppliedCouponID, chkUser, plainEmail, plainPhone)
+				cnt, err := countCouponUsageForCustomerDB(ctx, tx, r.encryptionKey, o.OrderID, o.AppliedCouponID, chkUser, plainEmail, plainPhone)
 				if err != nil {
 					return err
 				}
