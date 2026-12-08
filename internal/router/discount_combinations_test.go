@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"server/internal/auth"
@@ -65,6 +67,7 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		fee, custFee          float64
 	}{
 		{"PM-TST-COD", "pm-001", "CASH ON DELIVERY", `["Website","Store"]`, 0, 0},
+		{"PM-TST-PH", "pm-003", "PAYHERE", `["Website"]`, 3.3, 3.5},
 		{"PM-TST-KOKO", "pm-006", "KOKO", `["Store","Website"]`, 12.0, 13.5},
 	} {
 		res, err := env.DB.Exec(
@@ -197,12 +200,13 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		return b
 	}
 
-	orderReqSeq := 1
+	var orderReqSeq atomic.Int64
+	orderReqSeq.Store(1)
 	doOrderReq := func(payload map[string]any) *httptest.ResponseRecorder {
-		orderReqSeq++
+		seq := orderReqSeq.Add(1)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/web/orders", bytes.NewReader(mustJSON(payload)))
 		req.Header.Set("Content-Type", "application/json")
-		req.RemoteAddr = fmt.Sprintf("10.0.1.%d:12345", orderReqSeq)
+		req.RemoteAddr = fmt.Sprintf("10.0.%d.%d:12345", (seq/250)+1, (seq%250)+1)
 		w := httptest.NewRecorder()
 		env.Engine.ServeHTTP(w, req)
 		return w
@@ -633,6 +637,271 @@ func TestDiscountIndividualAndAllCombinations(t *testing.T) {
 		}
 		if beforeQty-afterQty != 2 {
 			t.Fatalf("expected p8Ref stock deduction of 2 (1 combo + 1 standalone), got %d -> %d", beforeQty, afterQty)
+		}
+	})
+
+	// 14. PerUserLimit blocks incognito / guest userId rotation using same email or phone
+	t.Run("14_PerUserLimitBlocksGuestRotation", func(t *testing.T) {
+		_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_PER1' OR code = 'TONCEPERUSER')`)
+		_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_PER1' OR code = 'TONCEPERUSER'`)
+		if _, err := env.DB.Exec(
+			`INSERT INTO coupons (ref, code, name, discount_type, discount_value, per_user_limit, status, is_active, is_deleted, created_at, updated_at)
+			 VALUES ('TCPN_PER1', 'TONCEPERUSER', 'Once Per Customer', 'FIXED', 500, 1, 'ACTIVE', 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		); err != nil {
+			t.Fatalf("seed TCPN_PER1: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_PER1')`)
+			_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_PER1'`)
+		})
+
+		oid1 := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(oid1)
+		_ = placeOrder(t, map[string]any{
+			"orderId":         oid1,
+			"userId":          "guest-alpha-001",
+			"paymentMethod":   "PAYHERE",
+			"paymentMethodId": "pm-003",
+			"couponCode":      "TONCEPERUSER",
+			"customer": map[string]any{
+				"name": "Abuse Tester", "email": "reuse@example.com", "phone": "0771112223", "address": "1 Main St", "city": "Colombo",
+			},
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+
+		// Attempt 2: rotate userId + change email, keep phone -> must fail 400
+		badPhoneW := doOrderReq(map[string]any{
+			"orderId":         "TST" + auth.NewRef("", 9, true),
+			"userId":          "guest-beta-002",
+			"paymentMethod":   "PAYHERE",
+			"paymentMethodId": "pm-003",
+			"couponCode":      "TONCEPERUSER",
+			"customer": map[string]any{
+				"name": "Abuse Tester", "email": "different@example.com", "phone": "+94771112223", "address": "1 Main St", "city": "Colombo",
+			},
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if badPhoneW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when reusing per_user_limit coupon via new guest userId + same phone, got %d (%s)", badPhoneW.Code, badPhoneW.Body.String())
+		}
+
+		// Attempt 3: rotate userId + change phone, keep email -> must fail 400
+		badEmailW := doOrderReq(map[string]any{
+			"orderId":         "TST" + auth.NewRef("", 9, true),
+			"userId":          "guest-gamma-003",
+			"paymentMethod":   "PAYHERE",
+			"paymentMethodId": "pm-003",
+			"couponCode":      "TONCEPERUSER",
+			"customer": map[string]any{
+				"name": "Abuse Tester", "email": "REUSE@example.com", "phone": "0779990001", "address": "1 Main St", "city": "Colombo",
+			},
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if badEmailW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when reusing per_user_limit coupon via new guest userId + same email, got %d (%s)", badEmailW.Code, badEmailW.Body.String())
+		}
+	})
+
+	// 15. Atomic usage_limit blocks concurrent race abuse on coupons & flash promotions
+	t.Run("15_AtomicUsageLimitBlocksConcurrentRace", func(t *testing.T) {
+		// 15a. Flash coupon with usage_limit = 1
+		_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_RACE1' OR code = 'TRACE1')`)
+		_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_RACE1' OR code = 'TRACE1'`)
+		if _, err := env.DB.Exec(
+			`INSERT INTO coupons (ref, code, name, discount_type, discount_value, usage_limit, usage_count, status, is_active, is_deleted, created_at, updated_at)
+			 VALUES ('TCPN_RACE1', 'TRACE1', 'Single Use Flash', 'FIXED', 500, 1, 0, 'ACTIVE', 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		); err != nil {
+			t.Fatalf("seed TCPN_RACE1: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_RACE1')`)
+			_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_RACE1'`)
+		})
+
+		const workers = 5
+		raceOrderIDs := make([]string, workers)
+		for i := 0; i < workers; i++ {
+			oid := "TST" + auth.NewRef("", 9, true)
+			raceOrderIDs[i] = oid
+			cleanupOrder(oid)
+		}
+
+		var wg sync.WaitGroup
+		codes := make([]int, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				w := doOrderReq(map[string]any{
+					"orderId":         raceOrderIDs[idx],
+					"paymentMethod":   "PAYHERE",
+					"paymentMethodId": "pm-003",
+					"couponCode":      "TRACE1",
+					"customer": map[string]any{
+						"name":    fmt.Sprintf("Racer %d", idx),
+						"email":   fmt.Sprintf("racer%d@example.com", idx),
+						"phone":   fmt.Sprintf("077444000%d", idx),
+						"address": "1 Race Rd",
+						"city":    "Colombo",
+					},
+					"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+				})
+				codes[idx] = w.Code
+			}(i)
+		}
+		wg.Wait()
+
+		okCount, rejCount := 0, 0
+		for _, c := range codes {
+			if c == http.StatusOK {
+				okCount++
+			} else if c == http.StatusBadRequest {
+				rejCount++
+			}
+		}
+		var finalUsage int
+		_ = env.DB.QueryRow(`SELECT usage_count FROM coupons WHERE ref = 'TCPN_RACE1'`).Scan(&finalUsage)
+		if okCount != 1 || okCount+rejCount != workers || finalUsage != 1 {
+			t.Fatalf("concurrent coupon usage_limit race failed: ok=%d rej=%d usage_count=%d codes=%v", okCount, rejCount, finalUsage, codes)
+		}
+
+		// 15b. Flash promotion with usage_limit = 1
+		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref = 'TPRM_RACE1'`)
+		if _, err := env.DB.Exec(
+			`INSERT INTO promotions (ref, name, type, status, conditions, actions, usage_limit, usage_count, stackable, priority, is_active, is_deleted, created_at, updated_at)
+			 VALUES ('TPRM_RACE1', 'Flash Promo Limit 1', 'FIXED_OFF', 'ACTIVE', '[]', '[{"type":"FIXED_OFF","value":1000}]', 1, 0, 0, 50, 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		); err != nil {
+			t.Fatalf("seed TPRM_RACE1: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref = 'TPRM_RACE1'`)
+		})
+
+		promoRaceIDs := make([]string, workers)
+		for i := 0; i < workers; i++ {
+			oid := "TST" + auth.NewRef("", 9, true)
+			promoRaceIDs[i] = oid
+			cleanupOrder(oid)
+		}
+		pCodes := make([]int, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				w := doOrderReq(map[string]any{
+					"orderId":         promoRaceIDs[idx],
+					"paymentMethod":   "PAYHERE",
+					"paymentMethodId": "pm-003",
+					"customer": map[string]any{
+						"name":    fmt.Sprintf("PRacer %d", idx),
+						"email":   fmt.Sprintf("pracer%d@example.com", idx),
+						"phone":   fmt.Sprintf("077555000%d", idx),
+						"address": "1 Promo Rd",
+						"city":    "Colombo",
+					},
+					"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+				})
+				pCodes[idx] = w.Code
+			}(i)
+		}
+		wg.Wait()
+		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE ref = 'TPRM_RACE1'`)
+
+		pOK := 0
+		for _, c := range pCodes {
+			if c == http.StatusOK {
+				pOK++
+			}
+		}
+		if pOK != 1 {
+			t.Fatalf("concurrent promo usage_limit race failed: expected exactly 1 winner (no 500s), got pOK=%d codes=%v", pOK, pCodes)
+		}
+	})
+
+	// 16. FirstOrderOnly blocks returning customer even when rotating guest userId
+	t.Run("16_FirstOrderOnlyBlocksReturningCustomer", func(t *testing.T) {
+		_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_FIRST' OR code = 'TNEWBIE10')`)
+		_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_FIRST' OR code = 'TNEWBIE10'`)
+		if _, err := env.DB.Exec(
+			`INSERT INTO coupons (ref, code, name, discount_type, discount_value, first_order_only, status, is_active, is_deleted, created_at, updated_at)
+			 VALUES ('TCPN_FIRST', 'TNEWBIE10', 'First Order Only', 'PERCENTAGE', 10, 1, 'ACTIVE', 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		); err != nil {
+			t.Fatalf("seed TCPN_FIRST: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_FIRST')`)
+			_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_FIRST'`)
+		})
+
+		firstOID := "TST" + auth.NewRef("", 9, true)
+		cleanupOrder(firstOID)
+		_ = placeOrder(t, map[string]any{
+			"orderId": firstOID, "userId": "guest-old-001",
+			"paymentMethod": "PAYHERE", "paymentMethodId": "pm-003",
+			"customer": map[string]any{
+				"name": "Prior Buyer", "email": "priorbuyer@example.com", "phone": "0778889990", "address": "5 Old Rd", "city": "Galle",
+			},
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+
+		retryW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "userId": "guest-brand-new-999",
+			"paymentMethod": "PAYHERE", "paymentMethodId": "pm-003",
+			"couponCode": "TNEWBIE10",
+			"customer": map[string]any{
+				"name": "Prior Buyer", "email": "alt@example.com", "phone": "0778889990", "address": "5 Old Rd", "city": "Galle",
+			},
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		if retryW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for first_order_only coupon with returning phone + new guest userId, got %d (%s)", retryW.Code, retryW.Body.String())
+		}
+	})
+
+	// 17. Variant/Size tampering & Rs. 0 IPG order guard
+	t.Run("17_VariantSizeTamperingAndZeroIPGGuard", func(t *testing.T) {
+		// Missing variantId when product has active variants -> 400
+		noVarW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "", "size": "42", "quantity": 1}},
+		})
+		if noVarW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for blank variantId on product with variants, got %d (%s)", noVarW.Code, noVarW.Body.String())
+		}
+
+		// Invalid size not offered on variant -> 400
+		badSizeW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": baseCustomer,
+			"items": []map[string]any{{"itemId": prod8k, "variantId": "v1", "size": "99", "quantity": 1}},
+		})
+		if badSizeW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid size '99', got %d (%s)", badSizeW.Code, badSizeW.Body.String())
+		}
+
+		// Rs. 0 total order via PayHere must reject cleanly BEFORE burning coupon usage_count
+		_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_FREEALL' OR code = 'TFREE2K')`)
+		_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_FREEALL' OR code = 'TFREE2K'`)
+		if _, err := env.DB.Exec(
+			`INSERT INTO coupons (ref, code, name, discount_type, discount_value, usage_limit, usage_count, status, is_active, is_deleted, created_at, updated_at)
+			 VALUES ('TCPN_FREEALL', 'TFREE2K', '2000 Off', 'FIXED', 2000, 1, 0, 'ACTIVE', 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		); err != nil {
+			t.Fatalf("seed TCPN_FREEALL: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = env.DB.Exec(`DELETE FROM coupon_usage WHERE coupon_id IN (SELECT id FROM coupons WHERE ref = 'TCPN_FREEALL')`)
+			_, _ = env.DB.Exec(`DELETE FROM coupons WHERE ref = 'TCPN_FREEALL'`)
+		})
+		rmFS := seedPromo("TPRM_FREEALL_FS", "FS Always", "FREE_SHIPPING", `[]`, `[{"type":"FREE_SHIPPING"}]`, true, 100)
+		zeroPayW := doOrderReq(map[string]any{
+			"orderId": "TST" + auth.NewRef("", 9, true), "paymentMethod": "PAYHERE", "paymentMethodId": "pm-003", "customer": baseCustomer,
+			"couponCode": "TFREE2K",
+			"items":      []map[string]any{{"itemId": prod2k, "variantId": "v1", "size": "42", "quantity": 1}},
+		})
+		rmFS()
+		var cpnUsage int
+		_ = env.DB.QueryRow(`SELECT usage_count FROM coupons WHERE ref = 'TCPN_FREEALL'`).Scan(&cpnUsage)
+		if zeroPayW.Code != http.StatusBadRequest || cpnUsage != 0 {
+			t.Fatalf("expected 400 and unburned usage_count=0 for Rs. 0 IPG order, got %d usage=%d (%s)", zeroPayW.Code, cpnUsage, zeroPayW.Body.String())
 		}
 	})
 }

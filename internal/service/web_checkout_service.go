@@ -389,10 +389,11 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 	if o.UserID != nil {
 		userIDStr = *o.UserID
 	}
-	var custEmail, custID string
+	var custEmail, custID, custPhone string
 	if o.Customer != nil {
 		custEmail = o.Customer.Email
 		custID = o.Customer.ID
+		custPhone = firstNonEmpty(o.Customer.Phone, o.Customer.ShippingPhone)
 	}
 
 	// Validate optional coupon (cannot be stacked with combo deals)
@@ -407,7 +408,7 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 			if chkUser == "" {
 				chkUser = custID
 			}
-			res, err := s.mktSvc.ValidateCoupon(ctx, o.CouponCode, chkUser, serverCartTotal, cartItems, custEmail, userPhone)
+			res, err := s.mktSvc.ValidateCoupon(ctx, o.CouponCode, chkUser, serverCartTotal, cartItems, custEmail, custPhone)
 			if err != nil {
 				return nil, err
 			}
@@ -463,6 +464,10 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 	o.Total = round2(taxableBase + o.Fee)
 	o.NetTotal = o.Total
 	o.TransactionFeeCharge = round2(o.Total * (merchantFeePct / 100.0))
+
+	if !isCOD && o.Total <= 0 {
+		return nil, apperror.BadRequest("Order total is Rs. 0.00 — online payment gateways require a positive amount. Please select Cash on Delivery.")
+	}
 
 	// Authoritative server-side in-house fraud risk scoring for COD orders
 	o.RiskStatus = "NORMAL"
@@ -541,6 +546,10 @@ func (s *WebCheckoutService) AddWebOrder(ctx context.Context, o domain.Order, ac
 
 	created, err := s.orderRepo.CreateWebsiteOrderTx(ctx, o, trackingUser)
 	if err != nil {
+		var appErr *apperror.AppError
+		if errors.As(err, &appErr) {
+			return nil, appErr
+		}
 		return nil, apperror.Internal("Failed to create website order", err)
 	}
 
@@ -637,11 +646,21 @@ func (s *WebCheckoutService) resolveAuthoritativeOrderItems(ctx context.Context,
 			return apperror.BadRequest(fmt.Sprintf("Item %q is no longer available — please remove it from your bag and re-add current items.", label))
 		}
 
+		var activeVariants []*domain.ProductVariant
+		for vIdx := range prod.Variants {
+			v := &prod.Variants[vIdx]
+			if !v.IsDeleted && v.Status {
+				activeVariants = append(activeVariants, v)
+			}
+		}
+
 		var matchedVariant *domain.ProductVariant
-		if it.VariantID != "" {
-			for vIdx := range prod.Variants {
-				v := &prod.Variants[vIdx]
-				if strings.EqualFold(v.VariantID, it.VariantID) && !v.IsDeleted && v.Status {
+		if len(activeVariants) > 0 {
+			if it.VariantID == "" {
+				return apperror.BadRequest(fmt.Sprintf("Please select a valid option for %q before checking out.", prod.Name))
+			}
+			for _, v := range activeVariants {
+				if strings.EqualFold(v.VariantID, it.VariantID) {
 					matchedVariant = v
 					break
 				}
@@ -653,6 +672,14 @@ func (s *WebCheckoutService) resolveAuthoritativeOrderItems(ctx context.Context,
 			if strings.TrimSpace(matchedVariant.VariantName) != "" {
 				it.VariantName = matchedVariant.VariantName
 			}
+			if len(matchedVariant.Sizes) > 0 {
+				it.Size = strings.TrimSpace(it.Size)
+				if it.Size == "" || !containsStr(matchedVariant.Sizes, it.Size) {
+					return apperror.BadRequest(fmt.Sprintf("Selected size for %q is invalid or unavailable.", prod.Name))
+				}
+			}
+		} else if it.VariantID != "" {
+			return apperror.BadRequest(fmt.Sprintf("Selected option for %q is no longer available — please remove it from your bag and re-add.", prod.Name))
 		}
 
 		if prod.BuyingPrice != nil {

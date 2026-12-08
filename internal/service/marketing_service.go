@@ -440,21 +440,19 @@ func (s *MarketingService) ValidateCoupon(ctx context.Context, code, userID stri
 		}
 	}
 
+	chkUser := strings.TrimSpace(userID)
+	if strings.EqualFold(chkUser, "guest") {
+		chkUser = ""
+	}
 	if coupon.PerUserLimit != nil && *coupon.PerUserLimit > 0 {
-		for _, ident := range []string{userID, phone, email} {
-			ident = strings.TrimSpace(ident)
-			if ident == "" || ident == "guest" {
-				continue
-			}
-			cnt, err := s.repo.CountCouponUsageByIdentifier(ctx, coupon.ID, ident)
-			if err == nil && cnt >= *coupon.PerUserLimit {
-				return domain.CouponValidationResult{Valid: false, Message: "You have already used this coupon"}, nil
-			}
+		cnt, err := s.repo.CountCouponUsageForCustomer(ctx, coupon.ID, chkUser, email, phone)
+		if err == nil && cnt >= *coupon.PerUserLimit {
+			return domain.CouponValidationResult{Valid: false, Message: "You have already used this coupon"}, nil
 		}
 	}
 
-	if coupon.FirstOrderOnly && (userID != "" || email != "" || phone != "") {
-		hasPrior, err := s.repo.HasPriorOrder(ctx, userID, email, phone)
+	if coupon.FirstOrderOnly && (chkUser != "" || strings.TrimSpace(email) != "" || strings.TrimSpace(phone) != "") {
+		hasPrior, err := s.repo.HasPriorOrder(ctx, chkUser, email, phone)
 		if err == nil && hasPrior {
 			return domain.CouponValidationResult{Valid: false, Message: "This coupon is only valid for first-time orders"}, nil
 		}

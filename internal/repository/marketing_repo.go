@@ -569,53 +569,153 @@ func (r *MarketingRepository) SoftDeleteCoupon(ctx context.Context, ref string) 
 }
 
 func (r *MarketingRepository) CountCouponUsageByIdentifier(ctx context.Context, couponRef, identifier string) (int, error) {
-	var count int
-	err := r.db.QueryRowContext(
-		ctx,
-		`SELECT COUNT(*)
-		 FROM coupon_usage cu
-		 INNER JOIN coupons c ON c.id = cu.coupon_id
-		 WHERE c.ref = ? AND LOWER(cu.user_ref) = LOWER(?)`,
-		couponRef, strings.TrimSpace(identifier),
-	).Scan(&count)
-	return count, err
+	return countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, couponRef, identifier, identifier, identifier)
+}
+
+func (r *MarketingRepository) CountCouponUsageForCustomer(ctx context.Context, couponRef, userID, email, phone string) (int, error) {
+	return countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, couponRef, userID, email, phone)
+}
+
+func isTrackableUserRef(uid string) bool {
+	u := strings.TrimSpace(uid)
+	return u != "" && !strings.EqualFold(u, "guest")
+}
+
+func firstNonEmptyRepo(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func countCouponUsageForCustomerDB(ctx context.Context, db *sql.DB, encryptionKey, couponRef, userID, email, phone string) (int, error) {
+	uid := strings.TrimSpace(userID)
+	targetEmail := strings.ToLower(strings.TrimSpace(email))
+	targetPhone := normalizeLast9Digits(phone)
+
+	seenOrders := make(map[string]struct{})
+
+	// 1. Check direct coupon_usage identifiers (user_ref / email / phone) excluding cancelled/refunded orders.
+	var identCandidates []string
+	if isTrackableUserRef(uid) {
+		identCandidates = append(identCandidates, uid)
+	}
+	if targetEmail != "" {
+		identCandidates = append(identCandidates, targetEmail)
+	}
+	if rawPhone := strings.TrimSpace(phone); rawPhone != "" && !strings.EqualFold(rawPhone, "guest") {
+		identCandidates = append(identCandidates, rawPhone)
+	}
+	for _, ident := range identCandidates {
+		rows, err := db.QueryContext(
+			ctx,
+			`SELECT COALESCE(NULLIF(cu.order_ref, ''), cu.ref)
+			 FROM coupon_usage cu
+			 INNER JOIN coupons c ON c.id = cu.coupon_id
+			 LEFT JOIN orders o ON o.ref = cu.order_ref
+			 WHERE c.ref = ? AND LOWER(cu.user_ref) = LOWER(?)
+			   AND (o.id IS NULL OR LOWER(o.status) NOT IN ('cancelled','refunded'))`,
+			couponRef, ident,
+		)
+		if err != nil {
+			return 0, err
+		}
+		for rows.Next() {
+			var ordKey string
+			if rows.Scan(&ordKey) == nil && ordKey != "" {
+				seenOrders[strings.ToLower(ordKey)] = struct{}{}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// 2. Scan active orders that actually redeemed this coupon and match by user_ref, encrypted email, or encrypted phone
+	// so incognito/localStorage clears or rotating guest IDs cannot bypass per_user_limit.
+	if isTrackableUserRef(uid) || targetEmail != "" || targetPhone != "" {
+		rows, err := db.QueryContext(
+			ctx,
+			`SELECT ref, COALESCE(user_ref,''), COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,'')
+			 FROM orders
+			 WHERE applied_coupon_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded')`,
+			couponRef,
+		)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ordRef, ordUserRef, rawEmail, rawPhone, rawShipPhone string
+			if rows.Scan(&ordRef, &ordUserRef, &rawEmail, &rawPhone, &rawShipPhone) != nil {
+				continue
+			}
+			matched := false
+			if isTrackableUserRef(uid) && isTrackableUserRef(ordUserRef) && strings.EqualFold(strings.TrimSpace(ordUserRef), uid) {
+				matched = true
+			}
+			if !matched && targetEmail != "" && strings.EqualFold(strings.TrimSpace(auth.DecryptOrderText(rawEmail, encryptionKey, ordRef)), targetEmail) {
+				matched = true
+			}
+			if !matched && targetPhone != "" {
+				decPhone := normalizeLast9Digits(auth.DecryptOrderText(rawPhone, encryptionKey, ordRef))
+				decShipPhone := normalizeLast9Digits(auth.DecryptOrderText(rawShipPhone, encryptionKey, ordRef))
+				if decPhone == targetPhone || decShipPhone == targetPhone {
+					matched = true
+				}
+			}
+			if matched && ordRef != "" {
+				seenOrders[strings.ToLower(ordRef)] = struct{}{}
+			}
+		}
+	}
+
+	return len(seenOrders), nil
 }
 
 func (r *MarketingRepository) HasPriorOrder(ctx context.Context, userID, email, phone string) (bool, error) {
-	if userID != "" {
+	return hasPriorOrderDB(ctx, r.db, r.encryptionKey, userID, email, phone)
+}
+
+func hasPriorOrderDB(ctx context.Context, db *sql.DB, encryptionKey, userID, email, phone string) (bool, error) {
+	uid := strings.TrimSpace(userID)
+	if isTrackableUserRef(uid) {
 		var count int
-		if err := r.db.QueryRowContext(
+		if err := db.QueryRowContext(
 			ctx,
 			`SELECT COUNT(*) FROM orders WHERE user_ref = ? AND LOWER(status) NOT IN ('cancelled','refunded')`,
-			userID,
+			uid,
 		).Scan(&count); err == nil && count > 0 {
 			return true, nil
 		}
 	}
-	if email != "" || phone != "" {
-		rows, err := r.db.QueryContext(
+	targetEmail := strings.ToLower(strings.TrimSpace(email))
+	targetPhone := normalizeLast9Digits(phone)
+	if targetEmail != "" || targetPhone != "" {
+		rows, err := db.QueryContext(
 			ctx,
-			`SELECT ref, COALESCE(customer_email,''), COALESCE(customer_phone,'')
+			`SELECT ref, COALESCE(customer_email,''), COALESCE(customer_phone,''), COALESCE(shipping_phone,'')
 			 FROM orders
-			 WHERE LOWER(status) NOT IN ('cancelled','refunded')
-			 ORDER BY created_at DESC LIMIT 500`,
+			 WHERE LOWER(status) NOT IN ('cancelled','refunded')`,
 		)
 		if err != nil {
 			return false, err
 		}
 		defer rows.Close()
-		targetEmail := strings.ToLower(strings.TrimSpace(email))
-		targetPhone := normalizeLast9Digits(phone)
 		for rows.Next() {
-			var ordRef, rawEmail, rawPhone string
-			if rows.Scan(&ordRef, &rawEmail, &rawPhone) != nil {
+			var ordRef, rawEmail, rawPhone, rawShipPhone string
+			if rows.Scan(&ordRef, &rawEmail, &rawPhone, &rawShipPhone) != nil {
 				continue
 			}
-			if targetEmail != "" && strings.EqualFold(strings.TrimSpace(auth.DecryptOrderText(rawEmail, r.encryptionKey, ordRef)), targetEmail) {
+			if targetEmail != "" && strings.EqualFold(strings.TrimSpace(auth.DecryptOrderText(rawEmail, encryptionKey, ordRef)), targetEmail) {
 				return true, nil
 			}
-			if targetPhone != "" && normalizeLast9Digits(auth.DecryptOrderText(rawPhone, r.encryptionKey, ordRef)) == targetPhone {
-				return true, nil
+			if targetPhone != "" {
+				decPhone := normalizeLast9Digits(auth.DecryptOrderText(rawPhone, encryptionKey, ordRef))
+				decShipPhone := normalizeLast9Digits(auth.DecryptOrderText(rawShipPhone, encryptionKey, ordRef))
+				if decPhone == targetPhone || decShipPhone == targetPhone {
+					return true, nil
+				}
 			}
 		}
 	}

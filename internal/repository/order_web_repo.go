@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
+	"server/internal/apperror"
 	"server/internal/auth"
 	"server/internal/database"
 	"server/internal/domain"
@@ -281,21 +283,107 @@ func (r *OrderRepository) CreateWebsiteOrderTx(ctx context.Context, o domain.Ord
 
 		if o.AppliedCouponID != "" {
 			var couponID uint64
-			if tx.QueryRowContext(ctx, `SELECT id FROM coupons WHERE ref = ? LIMIT 1`, o.AppliedCouponID).Scan(&couponID) == nil {
-				_, _ = tx.ExecContext(ctx, `UPDATE coupons SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3) WHERE id = ?`, couponID)
-				if resCU, err := tx.ExecContext(
-					ctx,
-					`INSERT INTO coupon_usage (ref, coupon_id, user_ref, order_ref, discount_applied, used_at) VALUES (?, ?, ?, ?, ?, ?)`,
-					auth.NewTempRef(), couponID, couponTrackingUser, o.OrderID, o.CouponDiscount, now,
-				); err == nil {
-					cuID, _ := resCU.LastInsertId()
-					_, _ = database.AssignRefTx(ctx, tx, "coupon_usage", cuID, auth.RefPrefixCouponUsage)
+			var usageLimit, perUserLimit sql.NullInt64
+			var firstOrderOnly, isActive, isDeleted bool
+			var couponStatus string
+			err := tx.QueryRowContext(
+				ctx,
+				`SELECT id, usage_limit, per_user_limit, first_order_only, status, is_active, is_deleted
+				 FROM coupons WHERE ref = ? FOR UPDATE`,
+				o.AppliedCouponID,
+			).Scan(&couponID, &usageLimit, &perUserLimit, &firstOrderOnly, &couponStatus, &isActive, &isDeleted)
+			if err == sql.ErrNoRows || isDeleted || !isActive || strings.EqualFold(couponStatus, "INACTIVE") {
+				return apperror.BadRequest("Coupon is no longer available")
+			}
+			if err != nil {
+				return err
+			}
+
+			var plainEmail, plainPhone, custTrackingID string
+			if o.Customer != nil {
+				plainEmail = strings.TrimSpace(o.Customer.Email)
+				plainPhone = firstNonEmptyRepo(o.Customer.Phone, o.Customer.ShippingPhone)
+				custTrackingID = strings.TrimSpace(o.Customer.ID)
+			}
+			chkUser := firstNonEmptyRepo(uRef, custTrackingID)
+
+			// Re-verify per-customer limits against committed DB state AFTER acquiring the coupon row lock,
+			// blocking concurrent race conditions and incognito/guest-ID rotation.
+			if firstOrderOnly && (isTrackableUserRef(chkUser) || plainEmail != "" || plainPhone != "") {
+				hasPrior, err := hasPriorOrderDB(ctx, r.db, r.encryptionKey, chkUser, plainEmail, plainPhone)
+				if err != nil {
+					return err
 				}
+				if hasPrior {
+					return apperror.BadRequest("Coupon Invalid: This coupon is only valid for first-time orders")
+				}
+			}
+			if perUserLimit.Valid && perUserLimit.Int64 > 0 {
+				cnt, err := countCouponUsageForCustomerDB(ctx, r.db, r.encryptionKey, o.AppliedCouponID, chkUser, plainEmail, plainPhone)
+				if err != nil {
+					return err
+				}
+				if cnt >= int(perUserLimit.Int64) {
+					return apperror.BadRequest("Coupon Invalid: You have already used this coupon")
+				}
+			}
+
+			resCpn, err := tx.ExecContext(
+				ctx,
+				`UPDATE coupons SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3)
+				 WHERE id = ? AND is_active = 1 AND is_deleted = 0
+				   AND (usage_limit IS NULL OR usage_limit <= 0 OR usage_count < usage_limit)`,
+				couponID,
+			)
+			if err != nil {
+				return err
+			}
+			if aff, _ := resCpn.RowsAffected(); aff == 0 {
+				return apperror.BadRequest("Coupon Invalid: Coupon usage limit reached")
+			}
+
+			resCU, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO coupon_usage (ref, coupon_id, user_ref, order_ref, discount_applied, used_at) VALUES (?, ?, ?, ?, ?, ?)`,
+				auth.NewTempRef(), couponID, couponTrackingUser, o.OrderID, o.CouponDiscount, now,
+			)
+			if err != nil {
+				return err
+			}
+			cuID, _ := resCU.LastInsertId()
+			if _, err := database.AssignRefTx(ctx, tx, "coupon_usage", cuID, auth.RefPrefixCouponUsage); err != nil {
+				return err
 			}
 		}
 
-		for _, promoRef := range o.AppliedPromotionIDs {
-			_, _ = tx.ExecContext(ctx, `UPDATE promotions SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3) WHERE ref = ?`, promoRef)
+		if len(o.AppliedPromotionIDs) > 0 {
+			seenPromo := make(map[string]struct{}, len(o.AppliedPromotionIDs))
+			promoRefs := make([]string, 0, len(o.AppliedPromotionIDs))
+			for _, ref := range o.AppliedPromotionIDs {
+				if ref == "" {
+					continue
+				}
+				if _, ok := seenPromo[ref]; !ok {
+					seenPromo[ref] = struct{}{}
+					promoRefs = append(promoRefs, ref)
+				}
+			}
+			sort.Strings(promoRefs)
+			for _, promoRef := range promoRefs {
+				resPrm, err := tx.ExecContext(
+					ctx,
+					`UPDATE promotions SET usage_count = usage_count + 1, updated_at = UTC_TIMESTAMP(3)
+					 WHERE ref = ? AND is_active = 1 AND is_deleted = 0
+					   AND (usage_limit IS NULL OR usage_limit <= 0 OR usage_count < usage_limit)`,
+					promoRef,
+				)
+				if err != nil {
+					return err
+				}
+				if aff, _ := resPrm.RowsAffected(); aff == 0 {
+					return apperror.Conflict("A promotion in your bag just reached its usage limit — please review your updated checkout and try again.")
+				}
+			}
 		}
 		return nil
 	})
