@@ -132,7 +132,7 @@ jobs:
 
           if [ "${HEALTHY}" -ne 1 ]; then
             echo "::error::Health check failed on ${TARGET_SLOT} (127.0.0.1:${TARGET_PORT}). Keeping ${OLD_SLOT} live!"
-            sudo systemctl status "neverbe-api@${TARGET_SLOT}" --no-pager || true
+            (sudo systemctl status "neverbe-api@${TARGET_SLOT}" </dev/null | cat) || true
             sudo systemctl stop "neverbe-api@${TARGET_SLOT}" || true
             exit 1
           fi
