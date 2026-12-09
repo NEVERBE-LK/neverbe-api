@@ -406,3 +406,116 @@ func TestPOSImmutableExchangeAndSameDayVoid(t *testing.T) {
 		t.Fatalf("expected prior-day POS void rejected 400, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestDeliverOrderMarkPaidAndPrepaidShippingSettlement(t *testing.T) {
+	env := newTestEnv(t)
+	stockRef, productRef, variantRef, size := seedOrderTestFixtures(t, env)
+
+	shipToDelivered := func(orderRef, paymentMethod string, total, shippingFee float64) {
+		t.Helper()
+		t.Cleanup(func() { cleanupTestOrder(env, orderRef) })
+		createBody, _ := json.Marshal(map[string]any{
+			"orderId":       orderRef,
+			"from":          "Website",
+			"stockId":       stockRef,
+			"status":        "Pending",
+			"paymentStatus": "Pending",
+			"paymentMethod": paymentMethod,
+			"shippingFee":   shippingFee,
+			"total":         total,
+			"customer": map[string]any{
+				"name":  "Nimal Silva",
+				"email": "nimal@example.com",
+				"phone": "0779998887",
+			},
+			"items": []map[string]any{
+				{
+					"itemId":      productRef,
+					"variantId":   variantRef,
+					"name":        "Lifecycle Sneaker",
+					"variantName": "Black",
+					"size":        size,
+					"quantity":    1,
+					"price":       total - shippingFee,
+					"buyingPrice": 3000,
+				},
+			},
+		})
+		if w := env.doReq(http.MethodPost, "/api/v1/erp/orders", env.AdminToken, createBody, "application/json"); w.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", orderRef, w.Code, w.Body.String())
+		}
+		if w := env.doReq(http.MethodPost, "/api/v1/erp/orders/"+orderRef+"/confirm", env.AdminToken, []byte(`{}`), "application/json"); w.Code != http.StatusOK {
+			t.Fatalf("confirm %s: %d %s", orderRef, w.Code, w.Body.String())
+		}
+		if w := env.doReq(http.MethodPost, "/api/v1/erp/orders/"+orderRef+"/ship", env.AdminToken, []byte(`{"courier":"Domex","trackingNumber":"DMX-DELIV-1"}`), "application/json"); w.Code != http.StatusOK {
+			t.Fatalf("ship %s: %d %s", orderRef, w.Code, w.Body.String())
+		}
+	}
+
+	// 1. Standard unpaid COD order -> Deliver with markPaid=true & autoCompleteIfPaid=true
+	codRef := auth.NewRef("WDP-", 6, true)
+	shipToDelivered(codRef, "COD", 10400, 400)
+
+	type deliverPayload struct {
+		Order struct {
+			Status        string  `json:"status"`
+			PaymentStatus string  `json:"paymentStatus"`
+			PaidAmount    float64 `json:"paidAmount"`
+			BalanceDue    float64 `json:"balanceDue"`
+		} `json:"order"`
+	}
+
+	w := env.doReq(http.MethodPost, "/api/v1/erp/orders/"+codRef+"/deliver", env.AdminToken, []byte(`{"markPaid":true,"autoCompleteIfPaid":true}`), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("deliver markPaid expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var codResp deliverPayload
+	if err := json.Unmarshal(w.Body.Bytes(), &codResp); err != nil {
+		t.Fatalf("unmarshal codResp: %v", err)
+	}
+	if codResp.Order.Status != "Completed" || codResp.Order.PaymentStatus != "Paid" || codResp.Order.PaidAmount != 10400 || codResp.Order.BalanceDue != 0 {
+		t.Fatalf("unexpected COD deliver response: %+v (%s)", codResp.Order, w.Body.String())
+	}
+	var pCount int
+	var pAmount float64
+	var pType string
+	if err := env.DB.QueryRow(
+		`SELECT COUNT(*), COALESCE(SUM(op.amount),0), COALESCE(MAX(op.payment_type),'')
+		 FROM order_payments op JOIN orders o ON o.id = op.order_id WHERE o.ref = ?`,
+		codRef,
+	).Scan(&pCount, &pAmount, &pType); err != nil {
+		t.Fatalf("query order_payments: %v", err)
+	}
+	if pCount != 1 || pAmount != 10400 || pType != "COD_SETTLEMENT" {
+		t.Fatalf("expected 1 COD_SETTLEMENT payment of 10400, got count=%d amount=%.2f type=%q", pCount, pAmount, pType)
+	}
+
+	// 2. Prepaid delivery fee COD order (delivery_fee_prepaid=1, paid_amount=0) -> settles balance (7990), stays Delivered when autoCompleteIfPaid=false
+	prepaidRef := auth.NewRef("WPP-", 6, true)
+	shipToDelivered(prepaidRef, "Cash on Delivery", 8440, 450)
+	if _, err := env.DB.Exec(`UPDATE orders SET delivery_fee_prepaid = 1 WHERE ref = ?`, prepaidRef); err != nil {
+		t.Fatalf("set delivery_fee_prepaid: %v", err)
+	}
+
+	w = env.doReq(http.MethodPost, "/api/v1/erp/orders/"+prepaidRef+"/deliver", env.AdminToken, []byte(`{"markPaid":true,"autoCompleteIfPaid":false}`), "application/json")
+	if w.Code != http.StatusOK {
+		t.Fatalf("deliver prepaid markPaid expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var ppResp deliverPayload
+	if err := json.Unmarshal(w.Body.Bytes(), &ppResp); err != nil {
+		t.Fatalf("unmarshal ppResp: %v", err)
+	}
+	if ppResp.Order.Status != "Delivered" || ppResp.Order.PaymentStatus != "Paid" || ppResp.Order.PaidAmount != 8440 || ppResp.Order.BalanceDue != 0 {
+		t.Fatalf("unexpected prepaid deliver response: %+v (%s)", ppResp.Order, w.Body.String())
+	}
+	var ppAmount float64
+	if err := env.DB.QueryRow(
+		`SELECT COALESCE(SUM(op.amount),0) FROM order_payments op JOIN orders o ON o.id = op.order_id WHERE o.ref = ?`,
+		prepaidRef,
+	).Scan(&ppAmount); err != nil {
+		t.Fatalf("query prepaid order_payments: %v", err)
+	}
+	if ppAmount != 7990 {
+		t.Fatalf("expected remaining COD settlement 7990 (excluding prepaid 450 fee), got %.2f", ppAmount)
+	}
+}

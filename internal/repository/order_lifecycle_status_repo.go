@@ -198,6 +198,7 @@ type TransitionOrderStatusInput struct {
 	Reason            string
 	Notes             string
 	RequirePaid       bool
+	MarkPaid          bool
 	LockInvoice       bool
 	Metadata          map[string]any
 }
@@ -214,17 +215,24 @@ func (r *OrderRepository) TransitionOrderStatusTx(
 
 	err := database.WithTx(ctx, r.db, func(tx *sql.Tx) error {
 		var internalID uint64
-		var curStatus, curPayStatus, curSource, curCourier, curTracking string
+		var curStatus, curPayStatus, curSource, curCourier, curTracking, curPayMethod, curPayMethodRef string
 		var deliveryPrepaid bool
 		var riskStatus string
+		var total, paidAmount, shippingFee float64
 		if err := tx.QueryRowContext(
 			ctx,
 			`SELECT id, status, payment_status, COALESCE(source_from,'Website'),
 			        COALESCE(courier,''), COALESCE(tracking_number,''),
-			        delivery_fee_prepaid, COALESCE(risk_status,'')
+			        delivery_fee_prepaid, COALESCE(risk_status,''),
+			        COALESCE(payment_method,''), COALESCE(payment_method_ref,''),
+			        total, paid_amount, shipping_fee
 			 FROM orders WHERE ref = ? FOR UPDATE`,
 			orderRef,
-		).Scan(&internalID, &curStatus, &curPayStatus, &curSource, &curCourier, &curTracking, &deliveryPrepaid, &riskStatus); err != nil {
+		).Scan(
+			&internalID, &curStatus, &curPayStatus, &curSource,
+			&curCourier, &curTracking, &deliveryPrepaid, &riskStatus,
+			&curPayMethod, &curPayMethodRef, &total, &paidAmount, &shippingFee,
+		); err != nil {
 			return err
 		}
 
@@ -250,6 +258,37 @@ func (r *OrderRepository) TransitionOrderStatusTx(
 
 		setParts := []string{"status = ?", "updated_at = ?"}
 		args := []any{target, now}
+		effectivePayStatus := curPayStatus
+		var settledAmount float64
+
+		if target == domain.OrderStatusDelivered && in.MarkPaid {
+			if normCurPay != domain.PaymentStatusPaid && normCurPay != domain.PaymentStatusRefunded && normCurPay != domain.PaymentStatusVoided {
+				effectivePaid := paidAmount
+				if deliveryPrepaid && domain.IsCODPaymentMethod(curPayMethod) && effectivePaid == 0 && shippingFee > 0 {
+					effectivePaid = shippingFee
+				}
+				remaining := round2Money(total - effectivePaid)
+				if remaining > 0.005 {
+					payType := "SALE"
+					if domain.IsCODPaymentMethod(curPayMethod) {
+						payType = "COD_SETTLEMENT"
+					}
+					if err := appendOrderPaymentTx(ctx, tx, internalID, orderRef, domain.OrderPayment{
+						PaymentType:     payType,
+						PaymentMethod:   curPayMethod,
+						PaymentMethodID: curPayMethodRef,
+						Amount:          remaining,
+						Notes:           firstNonEmptyRepo(strings.TrimSpace(in.Notes), "Payment settled automatically on delivery"),
+					}, actor, now); err != nil {
+						return err
+					}
+					settledAmount = remaining
+				}
+				effectivePayStatus = domain.PaymentStatusPaid
+				setParts = append(setParts, "paid_amount = ?", "payment_status = ?")
+				args = append(args, round2Money(total), domain.PaymentStatusPaid)
+			}
+		}
 
 		if courier != "" {
 			setParts = append(setParts, "courier = ?")
@@ -299,9 +338,12 @@ func (r *OrderRepository) TransitionOrderStatusTx(
 		if tracking != "" {
 			meta["trackingNumber"] = tracking
 		}
+		if settledAmount > 0 {
+			meta["paymentSettled"] = settledAmount
+		}
 
 		return appendOrderHistoryTx(
-			ctx, tx, internalID, curStatus, target, curPayStatus, action,
+			ctx, tx, internalID, curStatus, target, effectivePayStatus, action,
 			actor, in.Reason, in.Notes, meta, now,
 		)
 	})

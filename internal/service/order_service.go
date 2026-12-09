@@ -254,8 +254,9 @@ func (s *OrderService) ShipOrder(ctx context.Context, orderID string, in ShipOrd
 	return updated, nil
 }
 
-// DeliverOrderInput configures Shipped -> Delivered (and optional auto-complete if Paid).
+// DeliverOrderInput configures Shipped -> Delivered (and optional payment settlement / auto-complete).
 type DeliverOrderInput struct {
+	MarkPaid           bool   `json:"markPaid"`
 	AutoCompleteIfPaid bool   `json:"autoCompleteIfPaid"`
 	Notes              string `json:"notes"`
 	SendNotification   bool   `json:"sendNotification"`
@@ -269,6 +270,7 @@ func (s *OrderService) DeliverOrder(ctx context.Context, orderID string, in Deli
 		TargetStatus: domain.OrderStatusDelivered,
 		ActionType:   "DELIVERED",
 		Notes:        in.Notes,
+		MarkPaid:     in.MarkPaid,
 		LockInvoice:  true,
 	}, actor)
 	if err != nil {
