@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"server/internal/auth"
 	"server/internal/domain"
@@ -302,6 +303,53 @@ func TestPOSCartOrdersExchangesAndPettyCash(t *testing.T) {
 		if w := env.authedGet(ep); w.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d (%s)", ep, w.Code, w.Body.String())
 		}
+	}
+
+	// Verify /pos/orders/processing-count strictly increments only for current Asia/Colombo month Processing website orders.
+	baseW := env.authedGet("/api/v1/pos/orders/processing-count")
+	if baseW.Code != http.StatusOK {
+		t.Fatalf("baseline GET /pos/orders/processing-count failed: %d (%s)", baseW.Code, baseW.Body.String())
+	}
+	var baseResp struct {
+		Count int `json:"count"`
+	}
+	_ = json.Unmarshal(baseW.Body.Bytes(), &baseResp)
+
+	curProcRef := auth.NewRef("PPROC-CUR-", 5, true)
+	oldProcRef := auth.NewRef("PPROC-OLD-", 5, true)
+	t.Cleanup(func() {
+		cleanupTestOrder(env, curProcRef)
+		cleanupTestOrder(env, oldProcRef)
+	})
+	colombo := time.FixedZone("Asia/Colombo", 5*3600+30*60)
+	nowCol := time.Now().In(colombo)
+	curCreated := time.Date(nowCol.Year(), nowCol.Month(), nowCol.Day(), 10, 0, 0, 0, colombo).UTC()
+	prevMonthLastDay := time.Date(nowCol.Year(), nowCol.Month(), 1, 0, 0, 0, 0, colombo).Add(-2 * time.Hour).UTC()
+	for _, row := range []struct {
+		ref string
+		ts  time.Time
+	}{
+		{curProcRef, curCreated},
+		{oldProcRef, prevMonthLastDay},
+	} {
+		if _, err := env.DB.Exec(
+			`INSERT INTO orders (ref, source_from, status, payment_status, total, paid_amount, refunded_amount, net_total, created_at, updated_at)
+			 VALUES (?, 'Website', 'Processing', 'Pending', 5000, 0, 0, 5000, ?, ?)`,
+			row.ref, row.ts, row.ts,
+		); err != nil {
+			t.Fatalf("seed processing order %s: %v", row.ref, err)
+		}
+	}
+	procW := env.authedGet("/api/v1/pos/orders/processing-count")
+	if procW.Code != http.StatusOK {
+		t.Fatalf("GET /pos/orders/processing-count failed: %d (%s)", procW.Code, procW.Body.String())
+	}
+	var procResp struct {
+		Count int `json:"count"`
+	}
+	_ = json.Unmarshal(procW.Body.Bytes(), &procResp)
+	if procResp.Count != baseResp.Count+1 {
+		t.Fatalf("expected processing-count %d (baseline %d + 1 current-month, excluding previous month), got %d (%s)", baseResp.Count+1, baseResp.Count, procResp.Count, procW.Body.String())
 	}
 
 	// 1. POS Cart Add -> Update -> ClearAll restocks inventory atomically

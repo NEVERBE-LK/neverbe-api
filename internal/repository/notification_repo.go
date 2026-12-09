@@ -116,11 +116,20 @@ func (r *NotificationRepository) DeleteAllERPNotifications(ctx context.Context, 
 	return affected, nil
 }
 
+// CountProcessingWebsiteOrders counts current Asia/Colombo month Website orders in Processing status.
 func (r *NotificationRepository) CountProcessingWebsiteOrders(ctx context.Context) (int, error) {
+	colomboNow := time.Now().In(colomboZone)
+	monthStart := time.Date(colomboNow.Year(), colomboNow.Month(), 1, 0, 0, 0, 0, colomboZone)
+	nextMonthStart := monthStart.AddDate(0, 1, 0)
+
 	var count int
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT COUNT(*) FROM orders WHERE source_from = 'Website' AND status = 'Processing'`,
+		`SELECT COUNT(*) FROM orders
+		 WHERE LOWER(COALESCE(source_from,'')) IN ('website', 'online')
+		   AND UPPER(status) = 'PROCESSING'
+		   AND created_at >= ? AND created_at < ?`,
+		monthStart.UTC(), nextMonthStart.UTC(),
 	).Scan(&count)
 	return count, err
 }
