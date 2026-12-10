@@ -66,8 +66,15 @@ func (m *MessagingService) SendOrderConfirmationSMS(ctx context.Context, o domai
 	return body, m.SendSMS(ctx, phone, body)
 }
 
+// DefaultReviewURL is the branded shortlink redirecting to the NEVERBE Google review form.
+const DefaultReviewURL = "https://neverbe.lk/review"
+
 // BuildOrderStatusSMS returns the single-language English order status SMS.
 func BuildOrderStatusSMS(o domain.Order, newStatus string) string {
+	return buildOrderStatusSMS(o, newStatus, DefaultReviewURL)
+}
+
+func buildOrderStatusSMS(o domain.Order, newStatus, reviewURL string) string {
 	name := resolveCustomerFirstName(o.Customer)
 	orderID := formatOrderDisplayID(o.OrderID)
 	statusUpper := strings.ToUpper(strings.TrimSpace(newStatus))
@@ -86,7 +93,11 @@ func BuildOrderStatusSMS(o domain.Order, newStatus string) string {
 		}
 		return msg
 	case "DELIVERED":
-		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s has been delivered. Thank you for shopping with NEVERBE!", name, orderID)
+		link := strings.TrimSpace(reviewURL)
+		if link == "" {
+			link = DefaultReviewURL
+		}
+		return fmt.Sprintf("NEVERBE: Hi %s, your order #%s has been delivered! Loved your order? Review us on Google: %s", name, orderID, link)
 	case "COMPLETED":
 		msg := fmt.Sprintf("NEVERBE: Thank you %s! Your order #%s is now complete.", name, orderID)
 		tracking := strings.TrimSpace(o.TrackingNumber)
@@ -168,7 +179,7 @@ func (m *MessagingService) SendOrderStatusSMS(ctx context.Context, o domain.Orde
 	if phone == "" {
 		return "", nil
 	}
-	body := BuildOrderStatusSMS(o, newStatus)
+	body := buildOrderStatusSMS(o, newStatus, m.reviewURL())
 	return body, m.SendSMS(ctx, phone, body)
 }
 

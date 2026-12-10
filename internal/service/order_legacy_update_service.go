@@ -276,7 +276,7 @@ func (s *OrderService) dispatchOrderStatusNotification(orderRef, newStatus strin
 		}
 	}
 	if phone := FormatPhoneForSMS(firstNonEmpty(order.Customer.Phone, order.Customer.ShippingPhone)); phone != "" {
-		body := BuildOrderStatusSMS(*order, statusUpper)
+		body := buildOrderStatusSMS(*order, statusUpper, s.msg.reviewURL())
 		msgHash := sha256Hex("ORDER_STATUS_SMS|" + order.OrderID + "|" + phone + "|" + body)
 		dedupeKey := repository.NotificationDedupeKey("ORDER_STATUS_SMS", order.OrderID, phone, statusUpper, body)
 		if claimRef, claimed, err := s.repo.ClaimNotification(ctx, order.OrderID, "ORDER_STATUS_SMS", phone, body, msgHash, dedupeKey); err == nil && claimed {

@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -475,6 +477,14 @@ func TestLifecycleMessagingBuildersAndRenderers(t *testing.T) {
 		if st == "SHIPPED" && (!strings.Contains(sms, "Domex") || !strings.Contains(sms, "DMX778899")) {
 			t.Fatalf("SHIPPED SMS missing courier/tracking: %q", sms)
 		}
+		if st == "DELIVERED" {
+			if !strings.Contains(sms, DefaultReviewURL) || !strings.Contains(sms, "Review us on Google:") {
+				t.Fatalf("DELIVERED SMS missing Google review link: %q", sms)
+			}
+			if len(sms) > 160 {
+				t.Fatalf("DELIVERED SMS exceeded 160 chars (%d): %q", len(sms), sms)
+			}
+		}
 		if st == "CANCELLED" && !strings.Contains(sms, "refund") {
 			t.Fatalf("paid CANCELLED SMS should mention refund: %q", sms)
 		}
@@ -563,5 +573,107 @@ func TestLifecycleMessagingBuildersAndRenderers(t *testing.T) {
 	negSubj, negHTML, err := msg.RenderExchangeEmail(order, negEx, &storeCN)
 	if err != nil || !strings.Contains(negSubj, "EXG00002") || !strings.Contains(negHTML, "CRN00002") {
 		t.Fatalf("RenderExchangeEmail negative failed: subj=%q err=%v", negSubj, err)
+	}
+}
+
+func TestDeliverOrderAutoCompleteDispatchesDeliveredReviewSMS(t *testing.T) {
+	dsn := os.Getenv("MYSQL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("MYSQL_TEST_DSN not set")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var mu sync.Mutex
+	var capturedTexts []string
+	smsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &payload)
+		mu.Lock()
+		capturedTexts = append(capturedTexts, payload.Text)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK:1-MSG_GSM-36 Uploaded_Successfully"))
+	}))
+	defer smsSrv.Close()
+
+	emailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer emailSrv.Close()
+
+	encKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	orderRef := auth.NewRef("rev", 9, false)
+	cleanup := func() {
+		_, _ = db.Exec(`DELETE FROM notifications_sent WHERE order_ref = ?`, orderRef)
+		_, _ = db.Exec(`DELETE FROM order_payments WHERE order_id IN (SELECT id FROM orders WHERE ref = ?)`, orderRef)
+		_, _ = db.Exec(`DELETE FROM orders WHERE ref = ?`, orderRef)
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	_, err = db.Exec(
+		`INSERT INTO orders (ref, payment_status, payment_method, payment_method_ref, total, status, source_from, courier, tracking_number, customer_name, customer_email, customer_phone, created_at, updated_at)
+		 VALUES (?, 'Pending', 'COD', 'PM-REV', 8500.00, 'Shipped', 'Website', 'Domex', 'DMX-REV-1', 'Saman Perera', ?, ?, '2020-01-15 00:00:00.000', '2020-01-15 00:00:00.000')`,
+		orderRef,
+		auth.EncryptOrderText("saman@example.com", encKey, orderRef),
+		auth.EncryptOrderText("0771234567", encKey, orderRef),
+	)
+	if err != nil {
+		t.Fatalf("seed shipped order failed: %v", err)
+	}
+
+	orderRepo := repository.NewOrderRepository(db, encKey)
+	settingsRepo := repository.NewSettingsRepository(db)
+	notifRepo := repository.NewNotificationRepository(db)
+	cfg := config.Config{
+		MailtrapAPIKey: "test-mailtrap-key",
+		MailFrom:       "no-reply@neverbe.lk",
+		MailFromName:   "NEVERBE",
+		TextAPIKey:     "test-text-key",
+		WebBaseURL:     "https://neverbe.lk",
+	}
+	msg := NewMessagingService(cfg, settingsRepo)
+	msg.smsEndpoint = smsSrv.URL
+	msg.emailEndpoint = emailSrv.URL
+	orderSvc := NewOrderService(orderRepo, settingsRepo, notifRepo, msg)
+
+	updated, err := orderSvc.DeliverOrder(context.Background(), orderRef, DeliverOrderInput{
+		MarkPaid:           true,
+		AutoCompleteIfPaid: true,
+		SendNotification:   true,
+	}, domain.OrderActor{UserID: 1, Ref: "admin-1", Name: "Admin", Role: "admin"})
+	if err != nil {
+		t.Fatalf("DeliverOrder failed: %v", err)
+	}
+	if updated.Status != domain.OrderStatusCompleted {
+		t.Fatalf("expected Completed status with AutoCompleteIfPaid=true, got %s", updated.Status)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(capturedTexts)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedTexts) != 1 {
+		t.Fatalf("expected 1 review SMS dispatched on DeliverOrder, got %d (%v)", len(capturedTexts), capturedTexts)
+	}
+	if !strings.Contains(capturedTexts[0], DefaultReviewURL) || !strings.Contains(capturedTexts[0], "has been delivered! Loved your order?") {
+		t.Fatalf("expected DELIVERED Google review SMS, got %q", capturedTexts[0])
 	}
 }

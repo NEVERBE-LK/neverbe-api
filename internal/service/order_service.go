@@ -287,7 +287,6 @@ func (s *OrderService) DeliverOrder(ctx context.Context, orderID string, in Deli
 			LockInvoice:  true,
 		}, actor); compErr == nil {
 			updated = completed
-			notifyStatus = domain.OrderStatusCompleted
 		}
 	}
 

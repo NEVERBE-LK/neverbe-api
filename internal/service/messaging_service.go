@@ -59,6 +59,10 @@ func (m *MessagingService) ebillURL(orderID string) string {
 	return m.webBaseURL() + "/ebill/" + url.PathEscape(strings.TrimSpace(orderID))
 }
 
+func (m *MessagingService) reviewURL() string {
+	return m.webBaseURL() + "/review"
+}
+
 var nonDigitRegexp = regexp.MustCompile(`\D+`)
 
 // NormalizePhone strips formatting characters (spaces, +, -, parentheses) for comparison.
