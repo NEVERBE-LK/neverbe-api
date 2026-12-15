@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"server/internal/domain"
@@ -15,10 +16,10 @@ import (
 )
 
 const (
-	defaultIndexTTL     = 5 * time.Minute
-	maxImagesPerProduct = 4
+	defaultIndexTTL     = 1 * time.Hour
+	maxImagesPerProduct = 6
 	maxDownloadBytes    = 8 << 20
-	fetchWorkers        = 4
+	fetchWorkers        = 12
 )
 
 func productKey(p domain.Product) string {
@@ -40,14 +41,22 @@ type indexedEntry struct {
 	indexedAt   time.Time
 }
 
+type cachedURLDesc struct {
+	desc      Descriptor
+	ok        bool
+	fetchedAt time.Time
+}
+
 // Index caches compact pure-Go visual descriptors for products in memory.
 type Index struct {
 	r2         *storage.R2Client
 	httpClient *http.Client
 	ttl        time.Duration
 
-	mu      sync.RWMutex
-	entries map[string]indexedEntry
+	mu         sync.RWMutex
+	entries    map[string]indexedEntry
+	urlCache   map[string]cachedURLDesc
+	refreshing atomic.Bool
 }
 
 // NewIndex creates a visual product index using optional R2 direct reads + HTTP fallback.
@@ -55,10 +64,16 @@ func NewIndex(r2 *storage.R2Client) *Index {
 	return &Index{
 		r2: r2,
 		httpClient: &http.Client{
-			Timeout: 6 * time.Second,
+			Timeout: 4 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     30 * time.Second,
+			},
 		},
-		ttl:     defaultIndexTTL,
-		entries: make(map[string]indexedEntry),
+		ttl:      defaultIndexTTL,
+		entries:  make(map[string]indexedEntry),
+		urlCache: make(map[string]cachedURLDesc),
 	}
 }
 
@@ -71,12 +86,15 @@ func (idx *Index) Invalidate(productID string) {
 	defer idx.mu.Unlock()
 	if productID == "" {
 		idx.entries = make(map[string]indexedEntry)
+		idx.urlCache = make(map[string]cachedURLDesc)
 		return
 	}
 	delete(idx.entries, productID)
 }
 
-// EnsureProducts ensures all supplied products have fresh cached descriptors.
+// EnsureProducts ensures all supplied products have cached descriptors.
+// Missing or modified products (sourceKey changed) are indexed before returning;
+// expired entries whose URLs still match are refreshed asynchronously in the background.
 func (idx *Index) EnsureProducts(ctx context.Context, products []domain.Product) {
 	if idx == nil || len(products) == 0 {
 		return
@@ -90,6 +108,7 @@ func (idx *Index) EnsureProducts(ctx context.Context, products []domain.Product)
 
 	now := time.Now()
 	var todo []workItem
+	var stale []workItem
 
 	idx.mu.RLock()
 	for _, p := range products {
@@ -102,7 +121,16 @@ func (idx *Index) EnsureProducts(ctx context.Context, products []domain.Product)
 			continue
 		}
 		sig := strings.Join(urls, "|")
-		if existing, ok := idx.entries[pid]; ok && existing.sourceKey == sig && now.Sub(existing.indexedAt) < idx.ttl {
+		existing, ok := idx.entries[pid]
+		if ok && existing.sourceKey == sig {
+			if now.Sub(existing.indexedAt) < idx.ttl {
+				continue
+			}
+			stale = append(stale, workItem{
+				productID: pid,
+				sourceKey: sig,
+				urls:      urls,
+			})
 			continue
 		}
 		todo = append(todo, workItem{
@@ -113,54 +141,87 @@ func (idx *Index) EnsureProducts(ctx context.Context, products []domain.Product)
 	}
 	idx.mu.RUnlock()
 
-	if len(todo) == 0 {
-		return
-	}
-
-	ch := make(chan workItem)
-	var wg sync.WaitGroup
-	workers := fetchWorkers
-	if len(todo) < workers {
-		workers = len(todo)
-	}
-
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for item := range ch {
-				descs := make([]Descriptor, 0, len(item.urls))
-				for _, u := range item.urls {
-					raw, err := idx.fetchImageBytes(ctx, u)
-					if err != nil {
-						continue
-					}
-					d, err := ComputeDescriptor(raw)
-					if err != nil {
-						continue
-					}
-					descs = append(descs, d)
-				}
-				idx.mu.Lock()
-				idx.entries[item.productID] = indexedEntry{
-					descriptors: descs,
-					sourceKey:   item.sourceKey,
-					indexedAt:   time.Now(),
-				}
-				idx.mu.Unlock()
-			}
-		}()
-	}
-
-	for _, item := range todo {
-		select {
-		case <-ctx.Done():
-			break
-		case ch <- item:
+	runBatch := func(batchCtx context.Context, batch []workItem, bypassURLCache bool) {
+		if len(batch) == 0 {
+			return
 		}
+		ch := make(chan workItem)
+		var wg sync.WaitGroup
+		workers := fetchWorkers
+		if len(batch) < workers {
+			workers = len(batch)
+		}
+
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range ch {
+					descs := make([]Descriptor, 0, len(item.urls))
+					for _, u := range item.urls {
+						if !bypassURLCache {
+							idx.mu.RLock()
+							cached, hasURL := idx.urlCache[u]
+							idx.mu.RUnlock()
+							if hasURL && time.Since(cached.fetchedAt) < idx.ttl {
+								if cached.ok {
+									descs = append(descs, cached.desc)
+								}
+								continue
+							}
+						}
+
+						raw, err := idx.fetchImageBytes(batchCtx, u)
+						if err != nil {
+							idx.mu.Lock()
+							idx.urlCache[u] = cachedURLDesc{ok: false, fetchedAt: time.Now()}
+							idx.mu.Unlock()
+							continue
+						}
+						d, err := ComputeDescriptor(raw)
+						if err != nil {
+							idx.mu.Lock()
+							idx.urlCache[u] = cachedURLDesc{ok: false, fetchedAt: time.Now()}
+							idx.mu.Unlock()
+							continue
+						}
+						idx.mu.Lock()
+						idx.urlCache[u] = cachedURLDesc{desc: d, ok: true, fetchedAt: time.Now()}
+						idx.mu.Unlock()
+						descs = append(descs, d)
+					}
+					idx.mu.Lock()
+					idx.entries[item.productID] = indexedEntry{
+						descriptors: descs,
+						sourceKey:   item.sourceKey,
+						indexedAt:   time.Now(),
+					}
+					idx.mu.Unlock()
+				}
+			}()
+		}
+
+		for _, item := range batch {
+			select {
+			case <-batchCtx.Done():
+				break
+			case ch <- item:
+			}
+		}
+		close(ch)
+		wg.Wait()
 	}
-	close(ch)
-	wg.Wait()
+
+	if len(stale) > 0 && idx.refreshing.CompareAndSwap(false, true) {
+		go func(items []workItem) {
+			defer idx.refreshing.Store(false)
+			bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			runBatch(bgCtx, items, true)
+		}(stale)
+	}
+
+	runBatch(ctx, todo, false)
 }
 
 // Search matches raw query image bytes against cached descriptors for allowedProducts.
@@ -287,6 +348,17 @@ func collectCandidateURLs(p domain.Product) []string {
 	}
 
 	add(p.Thumbnail.URL)
+	// First pass: capture the lead image of every variant so all colorways are indexed
+	for _, v := range p.Variants {
+		for _, img := range v.Images {
+			prevLen := len(urls)
+			add(img.URL)
+			if len(urls) > prevLen {
+				break
+			}
+		}
+	}
+	// Second pass: fill remaining slots with secondary angle images
 	for _, v := range p.Variants {
 		for _, img := range v.Images {
 			add(img.URL)

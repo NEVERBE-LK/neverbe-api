@@ -1,8 +1,10 @@
 package router
 
 import (
+	"context"
 	"database/sql"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -82,6 +84,13 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	posSvc := service.NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, notifRepo, msgSvc, r2)
 	posSvc.SetVisionIndex(vision.NewIndex(r2))
 	posSvc.SetMarketingService(mktSvc)
+	if db != nil && !strings.EqualFold(cfg.Env, "testing") {
+		go func() {
+			warmCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			posSvc.WarmVisionIndex(warmCtx)
+		}()
+	}
 	orderSvc := service.NewOrderService(orderRepo, settingsRepo, notifRepo, msgSvc)
 	finSvc := service.NewFinanceService(finRepo, r2)
 	analyticsSvc := service.NewAnalyticsService(cfg, analyticsRepo, catalogRepo)

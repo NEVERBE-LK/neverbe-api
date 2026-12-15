@@ -190,6 +190,25 @@ func (s *POSService) SearchProductsByImage(ctx context.Context, stockID string, 
 	return ranked, nil
 }
 
+// WarmVisionIndex pre-computes visual descriptors for all active products in the background
+// so the first POS image search request responds immediately without waiting on cold R2 reads.
+func (s *POSService) WarmVisionIndex(ctx context.Context) {
+	if s.catalogRepo == nil {
+		return
+	}
+	if s.vision == nil {
+		s.vision = vision.NewIndex(s.r2)
+	}
+	activeOnly := true
+	products, err := s.catalogRepo.QueryProducts(ctx, domain.ProductFilter{
+		Status: &activeOnly,
+	})
+	if err != nil || len(products) == 0 {
+		return
+	}
+	s.vision.EnsureProducts(ctx, products)
+}
+
 func posProductMatches(p domain.Product, q string) bool {
 	if strings.Contains(strings.ToLower(p.Name), q) ||
 		strings.Contains(strings.ToLower(p.ProductID), q) ||
