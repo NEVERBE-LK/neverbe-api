@@ -69,6 +69,9 @@ func ProductionAllowedOrigins() []string {
 		"https://www.erp.neverbe.lk",
 		"https://pos.neverbe.lk",
 		"https://www.pos.neverbe.lk",
+		"tauri://localhost",
+		"http://tauri.localhost",
+		"https://tauri.localhost",
 	}
 }
 

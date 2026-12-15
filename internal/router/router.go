@@ -37,6 +37,7 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	allowAll := len(origins) == 1 && origins[0] == "*"
 	r.Use(cors.New(cors.Config{
 		AllowOrigins:     origins,
+		CustomSchemas:    []string{"tauri://"},
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Accept", "Accept-Version", "Authorization", "Content-Length", "Content-MD5", "Content-Type", "Date", "X-CSRF-Token", "X-Requested-With", "X-Api-Version", "X-Guest-Id", middleware.RequestIDHeader},
 		ExposeHeaders:    []string{"Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", middleware.RequestIDHeader},

@@ -18,6 +18,9 @@ func TestLoadProductionAllowedOrigins(t *testing.T) {
 		"https://www.erp.neverbe.lk",
 		"https://pos.neverbe.lk",
 		"https://www.pos.neverbe.lk",
+		"tauri://localhost",
+		"http://tauri.localhost",
+		"https://tauri.localhost",
 	}
 	if !slices.Equal(cfg.AllowedOrigins, want) {
 		t.Fatalf("expected production origins %v, got %v", want, cfg.AllowedOrigins)

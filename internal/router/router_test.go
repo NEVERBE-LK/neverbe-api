@@ -102,6 +102,9 @@ func TestProductionCORSAllowedOrigins(t *testing.T) {
 		"https://www.erp.neverbe.lk",
 		"https://pos.neverbe.lk",
 		"https://www.pos.neverbe.lk",
+		"tauri://localhost",
+		"http://tauri.localhost",
+		"https://tauri.localhost",
 	} {
 		// Preflight check
 		pre := httptest.NewRequest(http.MethodOptions, "/api/v1/health", nil)
