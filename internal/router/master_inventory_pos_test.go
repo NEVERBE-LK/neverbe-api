@@ -434,6 +434,26 @@ func TestPOSCartOrdersExchangesAndPettyCash(t *testing.T) {
 		t.Fatalf("expected encrypted phone in DB, got %q", rawPhone)
 	}
 
+	// Verify GET /api/v1/pos/orders returns today's recent POS orders capped at limit
+	listW := env.authedGet("/api/v1/pos/orders?stockId=" + stockRef + "&limit=10")
+	if listW.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/pos/orders failed: %d (%s)", listW.Code, listW.Body.String())
+	}
+	var listedOrders []domain.Order
+	if err := json.Unmarshal(listW.Body.Bytes(), &listedOrders); err != nil {
+		t.Fatalf("unmarshal GET /api/v1/pos/orders failed: %v (%s)", err, listW.Body.String())
+	}
+	foundOrder := false
+	for _, lo := range listedOrders {
+		if lo.OrderID == orderRef {
+			foundOrder = true
+			break
+		}
+	}
+	if !foundOrder || len(listedOrders) > 10 {
+		t.Fatalf("expected %q in today's recent <=10 POS orders, got len=%d (%s)", orderRef, len(listedOrders), listW.Body.String())
+	}
+
 	exW := env.authedGet("/api/v1/pos/exchange?orderId=" + orderRef)
 	if exW.Code != http.StatusOK {
 		t.Fatalf("GET exchange eligibility failed: %d (%s)", exW.Code, exW.Body.String())

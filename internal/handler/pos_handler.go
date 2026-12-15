@@ -5,12 +5,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"server/internal/apperror"
 	"server/internal/domain"
 	"server/internal/httputil"
 	"server/internal/middleware"
+	"server/internal/repository"
 	"server/internal/response"
 	"server/internal/service"
 )
@@ -222,6 +224,55 @@ func (h *POSHandler) TodayOrdersCount(c *gin.Context) {
 		return
 	}
 	response.JSON(c, http.StatusOK, gin.H{"count": count})
+}
+
+func (h *POSHandler) ListOrders(c *gin.Context) {
+	limit := 10
+	rawLimit := strings.TrimSpace(c.Query("limit"))
+	if rawLimit == "" {
+		rawLimit = strings.TrimSpace(c.Query("size"))
+	}
+	if rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	search := strings.TrimSpace(c.Query("search"))
+	if search == "" {
+		search = strings.TrimSpace(c.Query("orderId"))
+	}
+	from := strings.TrimSpace(c.Query("from"))
+	if from == "" {
+		from = "Store"
+	}
+	startDate := strings.TrimSpace(c.Query("startDate"))
+	endDate := strings.TrimSpace(c.Query("endDate"))
+	if startDate == "" && endDate == "" && search == "" {
+		colombo := time.FixedZone("Asia/Colombo", 5*3600+30*60)
+		today := time.Now().In(colombo).Format("2006-01-02")
+		startDate = today
+		endDate = today
+	}
+
+	orders, err := h.svc.ListPOSOrders(c.Request.Context(), repository.OrderFilter{
+		Page:      1,
+		Size:      limit,
+		StartDate: startDate,
+		EndDate:   endDate,
+		Status:    strings.TrimSpace(c.Query("status")),
+		OrderID:   search,
+		From:      from,
+		StockID:   strings.TrimSpace(c.Query("stockId")),
+	})
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, orders)
 }
 
 func (h *POSHandler) GetOrder(c *gin.Context) {

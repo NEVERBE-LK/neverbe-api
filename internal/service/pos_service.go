@@ -304,6 +304,33 @@ func (s *POSService) CountTodayPOSOrders(ctx context.Context, stockID string) (i
 	return count, nil
 }
 
+func (s *POSService) ListPOSOrders(ctx context.Context, filter repository.OrderFilter) ([]domain.Order, error) {
+	if err := s.requireRepos(); err != nil {
+		return nil, err
+	}
+	if filter.Page <= 0 {
+		filter.Page = 1
+	}
+	if filter.Size <= 0 {
+		filter.Size = 10
+	} else if filter.Size > 200 {
+		filter.Size = 200
+	}
+	if strings.TrimSpace(filter.From) == "" {
+		filter.From = "Store"
+	}
+	if strings.TrimSpace(filter.StartDate) == "" && strings.TrimSpace(filter.EndDate) == "" && strings.TrimSpace(filter.OrderID) == "" {
+		today := time.Now().In(colomboLoc).Format("2006-01-02")
+		filter.StartDate = today
+		filter.EndDate = today
+	}
+	orders, _, err := s.orderRepo.FindOrdersPaginated(ctx, filter)
+	if err != nil {
+		return nil, apperror.Internal("Failed to list POS orders", err)
+	}
+	return orders, nil
+}
+
 func (s *POSService) GetOrderByID(ctx context.Context, orderID string) (*domain.Order, error) {
 	if err := s.requireRepos(); err != nil {
 		return nil, err

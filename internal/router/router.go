@@ -548,6 +548,7 @@ func registerPOSRoutes(
 		posGroup.PUT("/cart", middleware.RequirePermission(db, "manage_pos_cart"), pos.UpdateCart)
 		posGroup.DELETE("/cart", middleware.RequirePermission(db, "manage_pos_cart"), pos.DeleteFromCart)
 
+		posGroup.GET("/orders", middleware.RequirePermission(db, "view_pos_orders"), pos.ListOrders)
 		posGroup.POST("/orders", middleware.RequirePermission(db, "create_pos_orders"), pos.CreateOrder)
 		posGroup.GET("/orders/processing-count", notifHandler.ProcessingOrdersCount)
 		posGroup.GET("/orders/today-count", middleware.RequirePermission(db, "access_pos"), pos.TodayOrdersCount)
