@@ -71,6 +71,27 @@ func (h *POSHandler) GetProducts(c *gin.Context) {
 	response.JSON(c, http.StatusOK, list)
 }
 
+func (h *POSHandler) SearchProductsByImage(c *gin.Context) {
+	imageBytes, stockID, limit, err := extractImageSearchPayload(c)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	if stockID == "" {
+		stockID = strings.TrimSpace(c.Query("stockId"))
+	}
+	if stockID == "" {
+		response.HandleError(c, apperror.BadRequest("stockId is required"))
+		return
+	}
+	list, err := h.svc.SearchProductsByImage(c.Request.Context(), stockID, imageBytes, limit)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, list)
+}
+
 func (h *POSHandler) GetInventory(c *gin.Context) {
 	stockID := strings.TrimSpace(c.Query("stockId"))
 	productID := strings.TrimSpace(c.Query("productId"))
@@ -104,6 +125,15 @@ func (h *POSHandler) GetPaymentMethods(c *gin.Context) {
 		return
 	}
 	response.JSON(c, http.StatusOK, methods)
+}
+
+func (h *POSHandler) GetActivePromotions(c *gin.Context) {
+	promos, err := h.svc.GetActivePromotions(c.Request.Context())
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, promos)
 }
 
 // ==================== POS Cart ====================

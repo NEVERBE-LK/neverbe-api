@@ -14,6 +14,7 @@ import (
 	"server/internal/response"
 	"server/internal/service"
 	"server/internal/storage"
+	"server/internal/vision"
 )
 
 // New builds the Gin engine with layered repositories -> services -> handlers and organized /api/v1 route groups.
@@ -77,9 +78,11 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	adminSvc := service.NewAdminService(adminRepo, settingsRepo, msgSvc)
 	settingsSvc := service.NewSettingsService(settingsRepo, catalogRepo, r2)
 	invSvc := service.NewInventoryService(invRepo)
-	posSvc := service.NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, notifRepo, msgSvc, r2)
-	orderSvc := service.NewOrderService(orderRepo, settingsRepo, notifRepo, msgSvc)
 	mktSvc := service.NewMarketingService(mktRepo, catalogRepo, r2)
+	posSvc := service.NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, notifRepo, msgSvc, r2)
+	posSvc.SetVisionIndex(vision.NewIndex(r2))
+	posSvc.SetMarketingService(mktSvc)
+	orderSvc := service.NewOrderService(orderRepo, settingsRepo, notifRepo, msgSvc)
 	finSvc := service.NewFinanceService(finRepo, r2)
 	analyticsSvc := service.NewAnalyticsService(cfg, analyticsRepo, catalogRepo)
 	ipgSvc := service.NewIPGService(cfg)
@@ -540,8 +543,10 @@ func registerPOSRoutes(
 		posGroup.POST("/auth/verify", authHandler.VerifyCredentials)
 		posGroup.GET("/stocks", middleware.RequirePermission(db, "access_pos"), pos.GetStocks)
 		posGroup.GET("/products", middleware.RequirePermission(db, "access_pos"), pos.GetProducts)
+		posGroup.POST("/products/image-search", middleware.RequirePermission(db, "access_pos"), pos.SearchProductsByImage)
 		posGroup.GET("/inventory", middleware.RequirePermission(db, "view_pos_inventory"), pos.GetInventory)
 		posGroup.GET("/payment-methods", middleware.RequirePermission(db, "access_pos"), pos.GetPaymentMethods)
+		posGroup.GET("/promotions", middleware.RequirePermission(db, "access_pos"), pos.GetActivePromotions)
 
 		posGroup.GET("/cart", middleware.RequirePermission(db, "manage_pos_cart"), pos.GetCart)
 		posGroup.POST("/cart", middleware.RequirePermission(db, "manage_pos_cart"), pos.AddToCart)

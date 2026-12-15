@@ -6,6 +6,8 @@ import (
 	"server/internal/auth"
 	"server/internal/database"
 	"server/internal/domain"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -96,8 +98,8 @@ func (r *OrderRepository) AddToPOSCart(ctx context.Context, item domain.POSCartI
 
 		_, err = tx.ExecContext(
 			ctx,
-			`UPDATE pos_cart SET quantity = quantity + ?, is_minus_stock = ? WHERE id = ?`,
-			qty, boolToTinyInt(curMinus || isMinus), cartID,
+			`UPDATE pos_cart SET quantity = quantity + ?, discount = discount + ?, is_minus_stock = ? WHERE id = ?`,
+			qty, item.Discount, boolToTinyInt(curMinus || isMinus), cartID,
 		)
 		return err
 	})
@@ -280,6 +282,30 @@ func (r *OrderRepository) CreatePOSOrder(ctx context.Context, o domain.Order, ca
 			custZip = emptyToNull(o.Customer.Zip)
 		}
 		custEmailHash, custPhoneHash, shipPhoneHash := orderContactBlindHashes(r.encryptionKey, rawEmail, rawPhone, "")
+		promoRefsJSON := marshalJSONOrNull(o.AppliedPromotionIDs)
+
+		seenPromo := make(map[string]struct{}, len(o.AppliedPromotionIDs)+1)
+		var promoRefs []string
+		for _, pr := range o.AppliedPromotionIDs {
+			pr = strings.TrimSpace(pr)
+			if pr != "" {
+				if _, ok := seenPromo[pr]; !ok {
+					seenPromo[pr] = struct{}{}
+					promoRefs = append(promoRefs, pr)
+				}
+			}
+		}
+		if o.AppliedPromotionID != "" {
+			if _, ok := seenPromo[o.AppliedPromotionID]; !ok {
+				promoRefs = append(promoRefs, o.AppliedPromotionID)
+			}
+		}
+		sort.Strings(promoRefs)
+		if len(promoRefs) > 0 {
+			if err := applyPromotionsTx(ctx, tx, promoRefs); err != nil {
+				return err
+			}
+		}
 
 		paidAmount := o.Total
 		if len(o.PaymentReceived) > 0 {
@@ -308,13 +334,15 @@ func (r *OrderRepository) CreatePOSOrder(ctx context.Context, o domain.Order, ca
 			    source_from, source_name, store_name, stock_id, stock_ref,
 			    customer_ref, customer_name, customer_email, customer_phone, customer_email_hash, customer_phone_hash,
 			    customer_address, customer_city, customer_zip, shipping_phone_hash,
+			    applied_promotion_ref, applied_promotion_refs, promotion_discount,
 			    completed_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?, 'Store', 'POS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?, ?, ?, 'Store', 'POS', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			o.OrderID, uidVal, emptyToNull(uRef), emptyToNull(o.PaymentID), payStatus, emptyToNull(o.PaymentMethod), emptyToNull(o.PaymentMethodID),
 			round2Money(o.Total), paidAmount, round2Money(o.Total),
 			round2Money(o.Discount), round2Money(o.ShippingFee), round2Money(o.TransactionFeeCharge), round2Money(o.Fee), status,
 			emptyToNull(o.StoreName), stockID, emptyToNull(o.StockID),
 			custRef, custName, custEmail, custPhone, custEmailHash, custPhoneHash, custAddr, custCity, custZip, shipPhoneHash,
+			emptyToNull(o.AppliedPromotionID), promoRefsJSON, round2Money(o.PromotionDiscount),
 			now, now, now,
 		)
 		if err != nil {

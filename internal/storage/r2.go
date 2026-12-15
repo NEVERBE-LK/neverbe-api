@@ -110,3 +110,31 @@ func (r *R2Client) PublicURL(key string) string {
 	}
 	return r.publicURL + "/" + resolved
 }
+
+// DownloadByURL fetches object bytes directly from R2 if url matches this client's PublicURL prefix.
+func (r *R2Client) DownloadByURL(ctx context.Context, rawURL string, maxBytes int64) ([]byte, bool, error) {
+	if r == nil || r.client == nil || r.publicURL == "" {
+		return nil, false, nil
+	}
+	prefix := strings.TrimRight(r.publicURL, "/") + "/"
+	if !strings.HasPrefix(rawURL, prefix) {
+		return nil, false, nil
+	}
+	key := strings.TrimPrefix(rawURL, prefix)
+	out, err := r.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return nil, true, fmt.Errorf("r2 get object %q: %w", key, err)
+	}
+	defer out.Body.Close()
+	if maxBytes <= 0 {
+		maxBytes = 8 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxBytes))
+	if err != nil {
+		return nil, true, fmt.Errorf("r2 read object %q: %w", key, err)
+	}
+	return data, true, nil
+}

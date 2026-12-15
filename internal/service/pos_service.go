@@ -20,6 +20,7 @@ import (
 	"server/internal/httputil"
 	"server/internal/repository"
 	"server/internal/storage"
+	"server/internal/vision"
 )
 
 const posExchangeMaxWorkingDays = 14
@@ -34,7 +35,9 @@ type POSService struct {
 	settingsRepo *repository.SettingsRepository
 	notifRepo    *repository.NotificationRepository
 	msg          *MessagingService
+	mktSvc       *MarketingService
 	r2           *storage.R2Client
+	vision       *vision.Index
 }
 
 // NewPOSService creates a POSService instance.
@@ -55,7 +58,30 @@ func NewPOSService(
 		notifRepo:    notifRepo,
 		msg:          msg,
 		r2:           r2,
+		vision:       vision.NewIndex(r2),
 	}
+}
+
+// SetVisionIndex overrides the visual index (allowing sharing one index across services).
+func (s *POSService) SetVisionIndex(idx *vision.Index) {
+	if idx != nil {
+		s.vision = idx
+	}
+}
+
+// SetMarketingService wires promotion evaluation for POS catalog & orders.
+func (s *POSService) SetMarketingService(mkt *MarketingService) {
+	if mkt != nil {
+		s.mktSvc = mkt
+	}
+}
+
+// GetActivePromotions lists currently active promotions for POS evaluation.
+func (s *POSService) GetActivePromotions(ctx context.Context) ([]domain.Promotion, error) {
+	if s.mktSvc == nil {
+		return []domain.Promotion{}, nil
+	}
+	return s.mktSvc.ListActivePromotions(ctx)
 }
 
 func (s *POSService) requireRepos() error {
@@ -140,6 +166,28 @@ func (s *POSService) SearchProductsByStock(ctx context.Context, stockID, query s
 		}
 	}
 	return matched, nil
+}
+
+// SearchProductsByImage ranks active products in stockID by pure-Go computer-vision similarity.
+func (s *POSService) SearchProductsByImage(ctx context.Context, stockID string, imageBytes []byte, limit int) ([]domain.Product, error) {
+	all, err := s.ListProductsByStock(ctx, stockID, 1, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(all) == 0 {
+		return []domain.Product{}, nil
+	}
+	if s.vision == nil {
+		s.vision = vision.NewIndex(s.r2)
+	}
+	if limit <= 0 || limit > 40 {
+		limit = 16
+	}
+	ranked, err := s.vision.RankProducts(ctx, all, imageBytes, limit)
+	if err != nil {
+		return nil, apperror.BadRequest(err.Error())
+	}
+	return ranked, nil
 }
 
 func posProductMatches(p domain.Product, q string) bool {
@@ -284,6 +332,38 @@ func (s *POSService) CreatePOSOrder(ctx context.Context, o domain.Order, cashier
 	if o.UserID == nil && cashierRef != "" {
 		u := cashierRef
 		o.UserID = &u
+	}
+
+	// Verify active automatic promotions server-side when POS order claims promotions.
+	if s.mktSvc != nil && (o.PromotionDiscount > 0 || len(o.AppliedPromotionIDs) > 0 || strings.TrimSpace(o.AppliedPromotionID) != "") {
+		cartItems := make([]domain.CartCheckItem, 0, len(o.Items))
+		var itemDiscountsSum, netBeforePromo float64
+		for _, it := range o.Items {
+			lineGross := round2(it.Price * float64(it.Quantity))
+			itemDiscountsSum += it.Discount
+			netBeforePromo += math.Max(0, lineGross-it.Discount)
+			cartItems = append(cartItems, domain.CartCheckItem{
+				ItemID:    it.ItemID,
+				ProductID: it.ItemID,
+				VariantID: it.VariantID,
+				Quantity:  it.Quantity,
+				Price:     it.Price,
+				Discount:  it.Discount,
+				Brand:     it.Brand,
+				Category:  it.Category,
+			})
+		}
+		promoDisc, _, promoIDs, err := s.mktSvc.CalculateCartPromotions(ctx, cartItems, round2(netBeforePromo))
+		if err == nil {
+			o.PromotionDiscount = round2(math.Min(promoDisc, netBeforePromo))
+			o.AppliedPromotionIDs = promoIDs
+			if len(promoIDs) > 0 {
+				o.AppliedPromotionID = promoIDs[0]
+			} else {
+				o.AppliedPromotionID = ""
+			}
+			o.Discount = round2(itemDiscountsSum + o.PromotionDiscount)
+		}
 	}
 
 	created, err := s.orderRepo.CreatePOSOrder(ctx, o, cashierID)

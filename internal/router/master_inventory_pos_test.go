@@ -1,9 +1,16 @@
 package router_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -553,5 +560,242 @@ func TestMixedNegativeAndPositiveSizeStockIsInStock(t *testing.T) {
 	_ = json.Unmarshal(webProdW.Body.Bytes(), &prodResp)
 	if !prodResp.InStock || prodResp.TotalStock != 1 {
 		t.Fatalf("expected web product inStock=true totalStock=1, got %+v", prodResp)
+	}
+}
+
+func makeTestShoePNG(bg, upper, sole color.RGBA, flip bool) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 96, 96))
+	for y := 0; y < 96; y++ {
+		for x := 0; x < 96; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+	for y := 30; y < 60; y++ {
+		for x := 16; x < 76; x++ {
+			px := x
+			if flip {
+				px = 95 - x
+			}
+			img.SetRGBA(px, y, upper)
+		}
+	}
+	for y := 60; y < 70; y++ {
+		for x := 14; x < 80; x++ {
+			px := x
+			if flip {
+				px = 95 - x
+			}
+			img.SetRGBA(px, y, sole)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestPOSImageSearch(t *testing.T) {
+	env := newTestEnv(t)
+
+	redPNG := makeTestShoePNG(
+		color.RGBA{255, 255, 255, 255},
+		color.RGBA{210, 30, 30, 255},
+		color.RGBA{30, 30, 30, 255},
+		false,
+	)
+	bluePNG := makeTestShoePNG(
+		color.RGBA{255, 255, 255, 255},
+		color.RGBA{25, 90, 215, 255},
+		color.RGBA{240, 240, 240, 255},
+		false,
+	)
+
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if strings.Contains(r.URL.Path, "blue") {
+			_, _ = w.Write(bluePNG)
+			return
+		}
+		_, _ = w.Write(redPNG)
+	}))
+	defer imgSrv.Close()
+
+	// Seed two products in the same POS stock so POS endpoint scores against both.
+	stockRef, redRef, stockID, redID, _ := env.seedStockAndProduct(5, 3000, 5500)
+	blueSuffix := strings.ToLower(auth.NewRef("sb-", 5, true))
+	blueRef := "pr-" + blueSuffix
+	blueInvRef := "iv-" + blueSuffix
+	blueRes, err := env.DB.Exec(
+		`INSERT INTO products (ref, name, name_lower, category, brand, buying_price, selling_price, market_price, discount, listing, status, is_deleted, total_stock, in_stock, thumbnail_url)
+		 VALUES (?, ?, ?, 'Sneakers', 'Adidas', 3000, 5500, 6000, 0, 1, 1, 0, 5, 1, ?)`,
+		blueRef, "Blue Shoe "+blueSuffix, "blue shoe "+blueSuffix, imgSrv.URL+"/blue.png",
+	)
+	if err != nil {
+		t.Fatalf("seed blue product: %v", err)
+	}
+	blueID, _ := blueRes.LastInsertId()
+	t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM stock_inventory WHERE ref = ?`, blueInvRef)
+		_, _ = env.DB.Exec(`DELETE FROM product_variants WHERE product_id = ?`, blueID)
+		_, _ = env.DB.Exec(`DELETE FROM products WHERE id = ?`, blueID)
+	})
+	if _, err := env.DB.Exec(`INSERT INTO product_variants (ref, product_id, variant_name, sizes, status, is_deleted) VALUES ('v1', ?, 'Blue', '["42"]', 1, 0)`, blueID); err != nil {
+		t.Fatalf("seed blue variant: %v", err)
+	}
+	if _, err := env.DB.Exec(`INSERT INTO stock_inventory (ref, product_id, variant_ref, size, stock_id, quantity) VALUES (?, ?, 'v1', '42', ?, 5)`, blueInvRef, blueID, stockID); err != nil {
+		t.Fatalf("seed blue inventory: %v", err)
+	}
+	if _, err := env.DB.Exec(`UPDATE products SET thumbnail_url = ? WHERE id = ?`, imgSrv.URL+"/red.png", redID); err != nil {
+		t.Fatalf("set red thumbnail: %v", err)
+	}
+
+	mirroredRedQuery := makeTestShoePNG(
+		color.RGBA{255, 255, 255, 255},
+		color.RGBA{210, 30, 30, 255},
+		color.RGBA{30, 30, 30, 255},
+		true,
+	)
+
+	// 1. POS multipart image search matches the red shoe first even when query is mirrored.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("stockId", stockRef)
+	_ = mw.WriteField("limit", "10")
+	fw, _ := mw.CreateFormFile("image", "query.png")
+	_, _ = fw.Write(mirroredRedQuery)
+	_ = mw.Close()
+
+	posW := env.doReq(http.MethodPost, "/api/v1/pos/products/image-search", env.AdminToken, body.Bytes(), mw.FormDataContentType())
+	if posW.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/pos/products/image-search multipart failed: %d (%s)", posW.Code, posW.Body.String())
+	}
+	var posHits []domain.Product
+	if err := json.Unmarshal(posW.Body.Bytes(), &posHits); err != nil {
+		t.Fatalf("decode pos hits: %v", err)
+	}
+	if len(posHits) == 0 || posHits[0].ID != redRef {
+		t.Fatalf("expected POS top hit %s, got %+v", redRef, posHits)
+	}
+
+	// 2. POS JSON base64 payload matches the blue shoe first.
+	jsonW := env.authedJSON(http.MethodPost, "/api/v1/pos/products/image-search", map[string]any{
+		"stockId":     stockRef,
+		"limit":       5,
+		"imageBase64": "data:image/png;base64," + base64.StdEncoding.EncodeToString(bluePNG),
+	})
+	if jsonW.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/pos/products/image-search json failed: %d (%s)", jsonW.Code, jsonW.Body.String())
+	}
+	var jsonHits []domain.Product
+	_ = json.Unmarshal(jsonW.Body.Bytes(), &jsonHits)
+	if len(jsonHits) == 0 || jsonHits[0].ID != blueRef {
+		t.Fatalf("expected POS JSON top hit %s, got %+v", blueRef, jsonHits)
+	}
+}
+
+func TestPOSPromotionsAndCartDiscountScaling(t *testing.T) {
+	env := newTestEnv(t)
+	stockRef, prodRef, _, _, _ := env.seedStockAndProduct(10, 3000, 6000)
+
+	promoRef := auth.NewRef("TPOSPRM-", 5, true)
+	resPromo, err := env.DB.Exec(
+		`INSERT INTO promotions (ref, name, description, type, status, conditions, actions, usage_limit, usage_count, stackable, priority, is_active, is_deleted, created_at, updated_at)
+		 VALUES (?, 'POS 2-Pair Deal', 'Save 1500 on 2 items', 'FIXED', 'ACTIVE', '[{"type":"MIN_QUANTITY","value":2}]', '[{"type":"FIXED_OFF","value":1500}]', 5, 0, 0, 100, 1, 0, UTC_TIMESTAMP(3), UTC_TIMESTAMP(3))`,
+		promoRef,
+	)
+	if err != nil {
+		t.Fatalf("seed POS promotion: %v", err)
+	}
+	promoID, _ := resPromo.LastInsertId()
+	t.Cleanup(func() {
+		_, _ = env.DB.Exec(`DELETE FROM promotions WHERE id = ?`, promoID)
+		_, _ = env.DB.Exec(`DELETE FROM pos_cart WHERE stock_ref = ?`, stockRef)
+	})
+
+	// 1. GET /api/v1/pos/promotions returns seeded active promo.
+	promoW := env.authedGet("/api/v1/pos/promotions")
+	if promoW.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/pos/promotions failed: %d (%s)", promoW.Code, promoW.Body.String())
+	}
+	if !strings.Contains(promoW.Body.String(), promoRef) {
+		t.Fatalf("expected %s in GET /api/v1/pos/promotions, got %s", promoRef, promoW.Body.String())
+	}
+
+	// 2. Adding the same discounted line item twice accumulates line discount alongside quantity.
+	for i := 0; i < 2; i++ {
+		wCart := env.authedMultipartData(http.MethodPost, "/api/v1/pos/cart", domain.POSCartItem{
+			ItemID:      prodRef,
+			VariantID:   "v1",
+			Name:        "Shoe",
+			VariantName: "Black",
+			Size:        "42",
+			Quantity:    1,
+			Price:       6000,
+			Discount:    500,
+			StockID:     stockRef,
+		})
+		if wCart.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/pos/cart #%d failed: %d (%s)", i+1, wCart.Code, wCart.Body.String())
+		}
+	}
+	cartW := env.authedGet("/api/v1/pos/cart?stockId=" + stockRef)
+	var cartList []domain.POSCartItem
+	if err := json.Unmarshal(cartW.Body.Bytes(), &cartList); err != nil {
+		t.Fatalf("decode pos cart: %v", err)
+	}
+	if len(cartList) != 1 || cartList[0].Quantity != 2 || cartList[0].Discount != 1000 {
+		t.Fatalf("expected quantity=2 and scaled discount=1000, got %+v", cartList)
+	}
+
+	// 3. POST /api/v1/pos/orders computes incremental promotion discount (1500 - 1000 = 500) & tracks promo usage.
+	orderRef := auth.NewRef("TPOSORD-", 5, true)
+	t.Cleanup(func() {
+		cleanupTestOrder(env, orderRef)
+	})
+	ordW := env.authedJSON(http.MethodPost, "/api/v1/pos/orders", domain.Order{
+		OrderID:             orderRef,
+		StockID:             stockRef,
+		From:                "Store",
+		PaymentMethod:       "CASH",
+		PaymentStatus:       "Paid",
+		Status:              "Completed",
+		Total:               10500,
+		Discount:            1500,
+		PromotionDiscount:   500,
+		AppliedPromotionID:  promoRef,
+		AppliedPromotionIDs: []string{promoRef},
+		Items: []domain.OrderItem{
+			{
+				ItemID:      prodRef,
+				VariantID:   "v1",
+				Name:        "Shoe",
+				VariantName: "Black",
+				Size:        "42",
+				Quantity:    2,
+				Price:       6000,
+				Discount:    1000,
+			},
+		},
+		PaymentReceived: []domain.OrderPayment{
+			{ID: "p1", PaymentMethod: "cash", Amount: 10500},
+		},
+	})
+	if ordW.Code != http.StatusCreated && ordW.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/pos/orders with promo failed: %d (%s)", ordW.Code, ordW.Body.String())
+	}
+	var envelope struct {
+		Order domain.Order `json:"order"`
+	}
+	if err := json.Unmarshal(ordW.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode pos order envelope: %v", err)
+	}
+	created := envelope.Order
+	if created.PromotionDiscount != 500 || created.AppliedPromotionID != promoRef || created.Discount != 1500 {
+		t.Fatalf("expected promoDiscount=500 appliedPromotionId=%s totalDiscount=1500, got %+v", promoRef, created)
+	}
+
+	var usageCount int
+	_ = env.DB.QueryRow(`SELECT usage_count FROM promotions WHERE id = ?`, promoID).Scan(&usageCount)
+	if usageCount != 1 {
+		t.Fatalf("expected promotion usage_count=1 after POS order, got %d", usageCount)
 	}
 }
