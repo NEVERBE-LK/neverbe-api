@@ -569,6 +569,40 @@ func TestWebCheckoutAuthoritativeCODPayHereKokoAndLegacyReject(t *testing.T) {
 		t.Fatalf("expected 400 on non-LKR PayHere notify, got %d (%s)", w.Code, w.Body.String())
 	}
 
+	// PayHere Notify with wrong merchant_id (even with matching md5 for that wrong merchant_id) must reject with 401
+	wrongMidSig := testMD5Upper("9999999" + phOrderID + fmt.Sprintf("%.2f", expPHTotal) + "LKR" + "2" + hashedSec)
+	wrongMidForm := url.Values{}
+	wrongMidForm.Set("merchant_id", "9999999")
+	wrongMidForm.Set("order_id", phOrderID)
+	wrongMidForm.Set("payment_id", "PH-WRONG-MID")
+	wrongMidForm.Set("payhere_amount", fmt.Sprintf("%.2f", expPHTotal))
+	wrongMidForm.Set("payhere_currency", "LKR")
+	wrongMidForm.Set("status_code", "2")
+	wrongMidForm.Set("md5sig", wrongMidSig)
+	if w := doReq(http.MethodPost, "/api/v1/web/ipg/payhere/notify", []byte(wrongMidForm.Encode()), "application/x-www-form-urlencoded"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong PayHere merchant_id, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// PayHere Notify with status_code = 0 (Pending) must return 200 without marking Failed
+	pendAmtStr := fmt.Sprintf("%.2f", expPHTotal)
+	pendSig := testMD5Upper(cfg.PayHereMerchantID + phOrderID + pendAmtStr + "LKR" + "0" + hashedSec)
+	pendForm := url.Values{}
+	pendForm.Set("merchant_id", cfg.PayHereMerchantID)
+	pendForm.Set("order_id", phOrderID)
+	pendForm.Set("payment_id", "PH-PEND-1")
+	pendForm.Set("payhere_amount", pendAmtStr)
+	pendForm.Set("payhere_currency", "LKR")
+	pendForm.Set("status_code", "0")
+	pendForm.Set("md5sig", pendSig)
+	if w := doReq(http.MethodPost, "/api/v1/web/ipg/payhere/notify", []byte(pendForm.Encode()), "application/x-www-form-urlencoded"); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PayHere status_code=0 pending notify, got %d (%s)", w.Code, w.Body.String())
+	}
+	var pendPayStatus string
+	_ = env.DB.QueryRow(`SELECT payment_status FROM orders WHERE ref = ?`, phOrderID).Scan(&pendPayStatus)
+	if pendPayStatus != "Pending" {
+		t.Fatalf("expected payment_status to stay Pending after status_code=0, got %s", pendPayStatus)
+	}
+
 	// PayHere Notify with status_code = -2 (Failed) keeps status Pending and sets payment_status Failed
 	goodAmtStr := fmt.Sprintf("%.2f", expPHTotal)
 	failSig := testMD5Upper(cfg.PayHereMerchantID + phOrderID + goodAmtStr + "LKR" + "-2" + hashedSec)
@@ -913,5 +947,87 @@ func TestWebCheckoutAuthoritativeCODPayHereKokoAndLegacyReject(t *testing.T) {
 	// Re-initiating -FEE after delivery fee already prepaid must return 400
 	if w := doReq(http.MethodPost, "/api/v1/web/ipg/payhere/initiate-shipping-prepaid", mustJSON(map[string]any{"orderId": codOrderID + "-FEE"}), "application/json"); w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 re-initiating already prepaid -FEE, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// 6. Koko orderView fallback verification: when webhook was missed, POST /web/ipg/koko/verify queries Koko orderView, verifies RSA sig, and marks order Paid
+	kokoFallbackOrderID := "KKV" + auth.NewRef("", 8, true)
+	cleanupOrder(kokoFallbackOrderID)
+	var capturedOrderViewForm url.Values
+	kokoMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/merchants/orderView" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		_ = r.ParseForm()
+		capturedOrderViewForm = r.PostForm
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(mustJSON(map[string]any{
+			"status":     "OK",
+			"statusCode": 200,
+			"content": map[string]any{
+				"orderId":   kokoFallbackOrderID,
+				"trnId":     "KK-VIEW-TRN-1",
+				"status":    "SUCCESS",
+				"signature": signKokoNotify(kokoFallbackOrderID, "KK-VIEW-TRN-1", "SUCCESS"),
+			},
+		})))
+	}))
+	defer kokoMock.Close()
+
+	cfgMock := cfg
+	cfgMock.KokoRedirectURL = kokoMock.URL + "/api/merchants/orderCreate"
+	engineMock := router.New(cfgMock, env.DB, nil)
+	doMockReq := func(method, path string, body []byte, ct string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(string(body)))
+		if body == nil {
+			req = httptest.NewRequest(method, path, nil)
+		}
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		w := httptest.NewRecorder()
+		engineMock.ServeHTTP(w, req)
+		return w
+	}
+
+	kokoCreate2 := doMockReq(http.MethodPost, "/api/v1/web/orders", mustJSON(map[string]any{
+		"orderId":       kokoFallbackOrderID,
+		"paymentMethod": "KOKO",
+		"customer":      map[string]any{"name": "Koko Fallback", "email": "kokoview@neverbe.local", "phone": "0771122334", "address": "1 Test", "city": "Colombo"},
+		"items":         []map[string]any{{"itemId": prodRef, "variantId": "v1", "size": "42", "quantity": 1, "price": 9999}},
+	}), "application/json")
+	if kokoCreate2.Code != http.StatusOK {
+		t.Fatalf("Koko fallback order create failed: %d (%s)", kokoCreate2.Code, kokoCreate2.Body.String())
+	}
+
+	verifyW := doMockReq(http.MethodPost, "/api/v1/web/ipg/koko/verify", mustJSON(map[string]any{"orderId": kokoFallbackOrderID}), "application/json")
+	if verifyW.Code != http.StatusOK {
+		t.Fatalf("KokoVerify failed: %d (%s)", verifyW.Code, verifyW.Body.String())
+	}
+	if capturedOrderViewForm.Get("_orderId") != kokoFallbackOrderID || capturedOrderViewForm.Get("_mId") != "koko-merchant-1" {
+		t.Fatalf("unexpected Koko orderView request form: %v", capturedOrderViewForm)
+	}
+	var verifyResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Paid          bool   `json:"paid"`
+			PaymentStatus string `json:"paymentStatus"`
+			TrnID         string `json:"trnId"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(verifyW.Body.Bytes(), &verifyResp)
+	if !verifyResp.Success || !verifyResp.Data.Paid || verifyResp.Data.PaymentStatus != "Paid" || verifyResp.Data.TrnID != "KK-VIEW-TRN-1" {
+		t.Fatalf("unexpected KokoVerify response: %+v (%s)", verifyResp, verifyW.Body.String())
+	}
+
+	// Idempotent replay after already Paid
+	verifyReplay := doMockReq(http.MethodPost, "/api/v1/web/ipg/koko/verify", mustJSON(map[string]any{"orderId": kokoFallbackOrderID}), "application/json")
+	if verifyReplay.Code != http.StatusOK {
+		t.Fatalf("KokoVerify idempotent replay failed: %d (%s)", verifyReplay.Code, verifyReplay.Body.String())
+	}
+	var kvPayStatus, kvPayID string
+	_ = env.DB.QueryRow(`SELECT payment_status, payment_id FROM orders WHERE ref = ?`, kokoFallbackOrderID).Scan(&kvPayStatus, &kvPayID)
+	if kvPayStatus != "Paid" || kvPayID != "KK-VIEW-TRN-1" {
+		t.Fatalf("expected Koko order Paid with KK-VIEW-TRN-1, got %s / %s", kvPayStatus, kvPayID)
 	}
 }

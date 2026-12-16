@@ -147,6 +147,86 @@ func (s *WebCheckoutService) ResolveKokoInitiation(ctx context.Context, req Koko
 	return req, nil
 }
 
+// VerifyAndSettleKokoOrder checks Koko's orderView API for a Koko order and settles it
+// if Koko confirms SUCCESS/APPROVED/COMPLETED.
+func (s *WebCheckoutService) VerifyAndSettleKokoOrder(ctx context.Context, ipg *IPGService, orderID string) (map[string]any, error) {
+	if err := s.requireRepos(); err != nil {
+		return nil, err
+	}
+	orderID = strings.TrimSpace(orderID)
+	if orderID == "" {
+		return nil, apperror.BadRequest("Order ID is required")
+	}
+	o, err := s.orderRepo.FindOrderByRef(ctx, orderID, false, "")
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, apperror.NotFound("Order not found")
+	}
+	if err != nil {
+		return nil, apperror.Internal("Failed to load order", err)
+	}
+	if !isKokoOrder(*o) {
+		return nil, apperror.BadRequest("Order payment method is not Koko")
+	}
+	if strings.EqualFold(o.PaymentStatus, domain.PaymentStatusPaid) {
+		return map[string]any{
+			"orderId":       o.OrderID,
+			"paid":          true,
+			"paymentStatus": o.PaymentStatus,
+			"status":        o.Status,
+			"trnId":         o.PaymentID,
+			"alreadyPaid":   true,
+		}, nil
+	}
+	if orderBlockedForPayment(o) {
+		return map[string]any{
+			"orderId":       o.OrderID,
+			"paid":          false,
+			"paymentStatus": o.PaymentStatus,
+			"status":        o.Status,
+		}, nil
+	}
+
+	res, err := ipg.VerifyKokoOrderViaAPI(ctx, o.OrderID)
+	if err != nil {
+		return nil, err
+	}
+	trnID := firstNonEmpty(strings.TrimSpace(res.TrnID), o.PaymentID)
+	if IsKokoSuccessStatus(res.Status) {
+		if err := s.HandlePaymentSuccess(ctx, o.OrderID, trnID, "Paid"); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"orderId":       o.OrderID,
+			"paid":          true,
+			"paymentStatus": domain.PaymentStatusPaid,
+			"status":        domain.OrderStatusProcessing,
+			"trnId":         trnID,
+			"kokoStatus":    res.Status,
+		}, nil
+	}
+	if IsKokoFailedStatus(res.Status) {
+		if err := s.HandlePaymentSuccess(ctx, o.OrderID, trnID, "Failed"); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"orderId":       o.OrderID,
+			"paid":          false,
+			"paymentStatus": domain.PaymentStatusFailed,
+			"status":        o.Status,
+			"trnId":         trnID,
+			"kokoStatus":    res.Status,
+		}, nil
+	}
+	return map[string]any{
+		"orderId":       o.OrderID,
+		"paid":          false,
+		"paymentStatus": o.PaymentStatus,
+		"status":        o.Status,
+		"trnId":         trnID,
+		"kokoStatus":    res.Status,
+	}, nil
+}
+
 // ConfirmPayHerePayment verifies PayHere webhook amount and currency match the persisted order before settlement.
 func (s *WebCheckoutService) ConfirmPayHerePayment(ctx context.Context, orderID, paymentID, paidAmountStr, currency string) error {
 	if err := s.requireRepos(); err != nil {

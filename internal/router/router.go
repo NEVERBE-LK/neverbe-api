@@ -635,6 +635,7 @@ func registerWebRoutes(
 		webGroup.POST("/ipg/payhere/notify", checkout.PayHereNotify)
 		webGroup.POST("/ipg/koko/initiate", sensitiveWriteLimit, checkout.KokoInitiate)
 		webGroup.POST("/ipg/koko/notify", checkout.KokoNotify)
+		webGroup.POST("/ipg/koko/verify", sensitiveWriteLimit, checkout.KokoVerify)
 
 		webGroup.GET("/customers/addresses", checkout.CustomerAddressesGet)
 		webGroup.POST("/customers/addresses", checkout.CustomerAddressesPost)

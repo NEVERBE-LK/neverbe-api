@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto"
 	"crypto/md5"
 	"crypto/rand"
@@ -9,10 +10,15 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"server/internal/apperror"
 	"server/internal/config"
@@ -118,6 +124,144 @@ func (s *IPGService) VerifyKokoNotification(orderID, trnID, status, sigB64 strin
 	return true, nil
 }
 
+// KokoOrderViewResult holds the verified order status returned by Koko's orderView API.
+type KokoOrderViewResult struct {
+	OrderID   string `json:"orderId"`
+	TrnID     string `json:"trnId"`
+	Status    string `json:"status"`
+	Desc      string `json:"desc"`
+	Signature string `json:"signature"`
+}
+
+// IsKokoSuccessStatus returns true if Koko reports a completed payment status.
+func IsKokoSuccessStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "SUCCESS", "APPROVED", "COMPLETED":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsKokoFailedStatus returns true if Koko reports a failed or cancelled payment status.
+func IsKokoFailedStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "FAILURE", "FAILED", "CANCELLED", "CANCELED":
+		return true
+	default:
+		return false
+	}
+}
+
+func kokoOrderViewURL(redirectURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(redirectURL), "/")
+	if trimmed == "" {
+		return "https://prodapi.paykoko.com/api/merchants/orderView"
+	}
+	if strings.HasSuffix(trimmed, "/orderCreate") {
+		return strings.TrimSuffix(trimmed, "/orderCreate") + "/orderView"
+	}
+	return trimmed + "/orderView"
+}
+
+// VerifyKokoOrderViaAPI queries Koko's orderView endpoint directly to verify an order's
+// live payment status when the asynchronous _responseUrl webhook is missed or delayed.
+func (s *IPGService) VerifyKokoOrderViaAPI(ctx context.Context, orderID string) (*KokoOrderViewResult, error) {
+	if s.cfg.KokoMerchantID == "" || s.cfg.KokoAPIKey == "" || s.cfg.KokoPrivateKey == "" {
+		return nil, apperror.ServiceUnavailable("Koko credentials missing in environment.")
+	}
+	orderID = strings.TrimSpace(orderID)
+	if orderID == "" {
+		return nil, apperror.BadRequest("Order ID is required")
+	}
+
+	const pluginName = "customapi"
+	const pluginVersion = "1.0.1"
+	dataString := s.cfg.KokoMerchantID + pluginName + pluginVersion + orderID + s.cfg.KokoAPIKey
+
+	privKey, err := parseRSAPrivateKey(s.cfg.KokoPrivateKey)
+	if err != nil {
+		return nil, apperror.Internal("Failed to parse Koko RSA private key", err)
+	}
+	sum := sha256.Sum256([]byte(dataString))
+	sigBytes, err := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, sum[:])
+	if err != nil {
+		return nil, apperror.Internal("Failed to sign Koko orderView request", err)
+	}
+	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)
+
+	form := url.Values{}
+	form.Set("_mId", s.cfg.KokoMerchantID)
+	form.Set("api_key", s.cfg.KokoAPIKey)
+	form.Set("_orderId", orderID)
+	form.Set("_pluginName", pluginName)
+	form.Set("_pluginVersion", pluginVersion)
+	form.Set("signature", sigB64)
+
+	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, kokoOrderViewURL(s.cfg.KokoRedirectURL), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, apperror.Internal("Failed to construct Koko orderView request", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := (&http.Client{Timeout: 12 * time.Second}).Do(req)
+	if err != nil {
+		return nil, apperror.ServiceUnavailable("Unable to reach Koko orderView API")
+	}
+	defer resp.Body.Close()
+
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, apperror.Internal("Failed reading Koko orderView response", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, apperror.BadRequest(fmt.Sprintf("Koko orderView returned HTTP %d", resp.StatusCode))
+	}
+
+	var parsed struct {
+		Status     string              `json:"status"`
+		StatusCode int                 `json:"statusCode"`
+		Content    KokoOrderViewResult `json:"content"`
+	}
+	if err := json.Unmarshal(rawBody, &parsed); err != nil {
+		return nil, apperror.Internal("Invalid JSON from Koko orderView", err)
+	}
+	if strings.TrimSpace(parsed.Content.Status) == "" {
+		return nil, apperror.BadRequest("Koko orderView response missing status")
+	}
+	if parsed.Content.OrderID != "" && !strings.EqualFold(strings.TrimSpace(parsed.Content.OrderID), orderID) {
+		return nil, apperror.BadRequest("Koko orderView orderId mismatch")
+	}
+	if sig := strings.TrimSpace(parsed.Content.Signature); sig != "" {
+		ok, err := s.VerifyKokoNotification(
+			firstNonEmptyStr(parsed.Content.OrderID, orderID),
+			parsed.Content.TrnID,
+			parsed.Content.Status,
+			sig,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, apperror.Unauthorized("Koko orderView signature verification failed")
+		}
+	}
+	return &parsed.Content, nil
+}
+
+func firstNonEmptyStr(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 // PayHereInitiateRequest represents fields sent to /web/ipg/payhere/initiate and /initiate-shipping-prepaid.
 type PayHereInitiateRequest struct {
 	OrderID   string `json:"orderId"`
@@ -175,6 +319,9 @@ func (s *IPGService) GeneratePayHerePayload(req PayHereInitiateRequest) (map[str
 func (s *IPGService) VerifyPayHereNotification(merchantID, orderID, amount, currency, statusCode, md5Sig string) (bool, error) {
 	if s.cfg.PayHereSecret == "" {
 		return false, apperror.ServiceUnavailable("PayHere merchant secret missing in environment")
+	}
+	if s.cfg.PayHereMerchantID != "" && strings.TrimSpace(merchantID) != strings.TrimSpace(s.cfg.PayHereMerchantID) {
+		return false, nil
 	}
 	hashedSecret := strings.ToUpper(md5Hex(s.cfg.PayHereSecret))
 	expected := strings.ToUpper(md5Hex(merchantID + orderID + amount + currency + statusCode + hashedSecret))

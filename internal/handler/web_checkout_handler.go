@@ -262,13 +262,18 @@ func (h *WebCheckoutHandler) PayHereInitiate(c *gin.Context) {
 }
 
 func (h *WebCheckoutHandler) PayHereNotify(c *gin.Context) {
-	merchantID := c.PostForm("merchant_id")
-	orderID := c.PostForm("order_id")
-	paymentID := c.PostForm("payment_id")
-	amount := c.PostForm("payhere_amount")
-	currency := c.PostForm("payhere_currency")
-	statusCode := c.PostForm("status_code")
-	md5Sig := c.PostForm("md5sig")
+	merchantID := strings.TrimSpace(c.PostForm("merchant_id"))
+	orderID := strings.TrimSpace(c.PostForm("order_id"))
+	paymentID := strings.TrimSpace(c.PostForm("payment_id"))
+	amount := strings.TrimSpace(c.PostForm("payhere_amount"))
+	currency := strings.TrimSpace(c.PostForm("payhere_currency"))
+	statusCode := strings.TrimSpace(c.PostForm("status_code"))
+	md5Sig := strings.TrimSpace(c.PostForm("md5sig"))
+
+	if merchantID == "" || orderID == "" || amount == "" || currency == "" || statusCode == "" || md5Sig == "" {
+		response.JSON(c, http.StatusBadRequest, gin.H{"message": "Missing required PayHere fields"})
+		return
+	}
 
 	ok, err := h.ipg.VerifyPayHereNotification(merchantID, orderID, amount, currency, statusCode, md5Sig)
 	if err != nil {
@@ -290,6 +295,11 @@ func (h *WebCheckoutHandler) PayHereNotify(c *gin.Context) {
 			return
 		}
 		response.JSON(c, http.StatusOK, gin.H{"message": "Payment Successful"})
+		return
+	}
+
+	if statusCode == "0" {
+		response.JSON(c, http.StatusOK, gin.H{"message": "Payment Pending"})
 		return
 	}
 
@@ -323,6 +333,29 @@ func (h *WebCheckoutHandler) KokoNotify(c *gin.Context) {
 	signature := strings.TrimSpace(c.PostForm("signature"))
 
 	if orderID == "" || trnID == "" || status == "" || signature == "" {
+		var body struct {
+			OrderID   string `json:"orderId"`
+			TrnID     string `json:"trnId"`
+			Status    string `json:"status"`
+			Signature string `json:"signature"`
+		}
+		if err := httputil.BindPayload(c, &body); err == nil {
+			if orderID == "" {
+				orderID = strings.TrimSpace(body.OrderID)
+			}
+			if trnID == "" {
+				trnID = strings.TrimSpace(body.TrnID)
+			}
+			if status == "" {
+				status = strings.TrimSpace(body.Status)
+			}
+			if signature == "" {
+				signature = strings.TrimSpace(body.Signature)
+			}
+		}
+	}
+
+	if orderID == "" || trnID == "" || status == "" || signature == "" {
 		response.JSON(c, http.StatusBadRequest, gin.H{"message": "Missing required fields"})
 		return
 	}
@@ -338,7 +371,7 @@ func (h *WebCheckoutHandler) KokoNotify(c *gin.Context) {
 	}
 
 	targetStatus := "Failed"
-	if strings.EqualFold(status, "SUCCESS") {
+	if service.IsKokoSuccessStatus(status) {
 		targetStatus = "Paid"
 	}
 	if err := h.svc.HandlePaymentSuccess(c.Request.Context(), orderID, trnID, targetStatus); err != nil {
@@ -346,6 +379,22 @@ func (h *WebCheckoutHandler) KokoNotify(c *gin.Context) {
 		return
 	}
 	response.JSON(c, http.StatusOK, gin.H{"message": "Notification processed"})
+}
+
+func (h *WebCheckoutHandler) KokoVerify(c *gin.Context) {
+	var req struct {
+		OrderID string `json:"orderId"`
+	}
+	_ = httputil.BindPayload(c, &req)
+	if strings.TrimSpace(req.OrderID) == "" {
+		req.OrderID = strings.TrimSpace(c.Query("orderId"))
+	}
+	res, err := h.svc.VerifyAndSettleKokoOrder(c.Request.Context(), h.ipg, req.OrderID)
+	if err != nil {
+		response.HandleError(c, err)
+		return
+	}
+	response.JSON(c, http.StatusOK, gin.H{"success": true, "data": res})
 }
 
 // ==================== Customer Addresses & Autofill ====================
