@@ -28,7 +28,7 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	r := gin.New()
 	_ = r.SetTrustedProxies([]string{"127.0.0.1", "::1"})
 	r.TrustedPlatform = gin.PlatformCloudflare
-	r.Use(middleware.RequestID(), middleware.SlogAccessLogger(), middleware.SlogRecovery())
+	r.Use(middleware.RequestID(), middleware.SlogAccessLogger(), middleware.SlogRecovery(), middleware.GeoRestrict(cfg))
 	origins := cfg.AllowedOrigins
 	if len(origins) == 0 {
 		if cfg.IsProduction() {
@@ -81,6 +81,11 @@ func New(cfg config.Config, db *sql.DB, r2 *storage.R2Client) *gin.Engine {
 	settingsSvc := service.NewSettingsService(settingsRepo, catalogRepo, r2)
 	invSvc := service.NewInventoryService(invRepo)
 	mktSvc := service.NewMarketingService(mktRepo, catalogRepo, r2)
+	if !cfg.IsTesting() {
+		catalogSvc.SetCacheTTL(20 * time.Second)
+		settingsSvc.SetCacheTTL(60 * time.Second)
+		mktSvc.SetCacheTTL(20 * time.Second)
+	}
 	posSvc := service.NewPOSService(orderRepo, invRepo, catalogRepo, settingsRepo, notifRepo, msgSvc, r2)
 	posSvc.SetVisionIndex(vision.NewIndex(r2))
 	posSvc.SetMarketingService(mktSvc)
@@ -595,40 +600,44 @@ func registerWebRoutes(
 	webGroup := v1.Group("/web")
 	webGroup.Use(publicWebLimit)
 	{
-		webGroup.GET("/brands", catalog.ListBrands)
-		webGroup.GET("/brands/dropdown", catalog.BrandDropdown)
-		webGroup.GET("/categories/dropdown", catalog.CategoryDropdown)
-		webGroup.GET("/sizes/dropdown", catalog.SizeDropdown)
+		catalogReadCache := middleware.PublicCacheControl(30*time.Second, 120*time.Second, 300*time.Second)
+		refReadCache := middleware.PublicCacheControl(60*time.Second, 300*time.Second, 600*time.Second)
+		noStore := middleware.NoStore()
 
-		webGroup.GET("/products", catalog.ListProducts)
-		webGroup.GET("/products/new", catalog.ListNewArrivals)
-		webGroup.GET("/products/deals", catalog.ListDeals)
-		webGroup.GET("/products/hot", catalog.ListHotProducts)
-		webGroup.GET("/products/search", catalog.SearchProducts)
-		webGroup.GET("/products/:itemId", catalog.GetProduct)
-		webGroup.GET("/products/:itemId/similar", catalog.GetSimilarProducts)
+		webGroup.GET("/brands", refReadCache, catalog.ListBrands)
+		webGroup.GET("/brands/dropdown", refReadCache, catalog.BrandDropdown)
+		webGroup.GET("/categories/dropdown", refReadCache, catalog.CategoryDropdown)
+		webGroup.GET("/sizes/dropdown", refReadCache, catalog.SizeDropdown)
 
-		webGroup.GET("/inventory", catalog.GetInventoryStock)
-		webGroup.GET("/inventory/batch", catalog.GetBatchInventoryStock)
+		webGroup.GET("/products", catalogReadCache, catalog.ListProducts)
+		webGroup.GET("/products/new", catalogReadCache, catalog.ListNewArrivals)
+		webGroup.GET("/products/deals", catalogReadCache, catalog.ListDeals)
+		webGroup.GET("/products/hot", catalogReadCache, catalog.ListHotProducts)
+		webGroup.GET("/products/search", catalogReadCache, catalog.SearchProducts)
+		webGroup.GET("/products/:itemId", catalogReadCache, catalog.GetProduct)
+		webGroup.GET("/products/:itemId/similar", catalogReadCache, catalog.GetSimilarProducts)
 
-		webGroup.GET("/combos", webMkt.ListCombos)
-		webGroup.GET("/combos/:id", webMkt.GetCombo)
-		webGroup.GET("/coupons", webMkt.ListCoupons)
+		webGroup.GET("/inventory", noStore, catalog.GetInventoryStock)
+		webGroup.GET("/inventory/batch", noStore, catalog.GetBatchInventoryStock)
+
+		webGroup.GET("/combos", catalogReadCache, webMkt.ListCombos)
+		webGroup.GET("/combos/:id", catalogReadCache, webMkt.GetCombo)
+		webGroup.GET("/coupons", catalogReadCache, webMkt.ListCoupons)
 		webGroup.POST("/coupons/validate", sensitiveWriteLimit, webMkt.ValidateCoupon)
-		webGroup.GET("/promotions", webMkt.ListPromotions)
+		webGroup.GET("/promotions", catalogReadCache, webMkt.ListPromotions)
 
-		webGroup.GET("/payment-methods", checkout.ListPaymentMethods)
+		webGroup.GET("/payment-methods", catalogReadCache, checkout.ListPaymentMethods)
 		webGroup.POST("/fraud-check", sensitiveWriteLimit, checkout.FraudCheck)
 		webGroup.POST("/otp", authRateLimit, checkout.SendOTP)
 		webGroup.POST("/otp/verify", authRateLimit, checkout.VerifyOTP)
 
-		webGroup.GET("/orders", checkout.ListUserOrders)
+		webGroup.GET("/orders", noStore, checkout.ListUserOrders)
 		webGroup.POST("/orders", sensitiveWriteLimit, checkout.CreateOrder)
-		webGroup.GET("/orders/generate-id", sensitiveWriteLimit, checkout.GenerateOrderID)
-		webGroup.GET("/orders/:orderId", checkout.GetOrder)
-		webGroup.GET("/orders/:orderId/prepaid-status", checkout.GetOrderPrepaidStatus)
-		webGroup.GET("/orders/:orderId/tracking", checkout.GetOrderTracking)
-		webGroup.GET("/orders/:orderId/cod/notifications", checkout.TriggerCODNotifications)
+		webGroup.GET("/orders/generate-id", noStore, sensitiveWriteLimit, checkout.GenerateOrderID)
+		webGroup.GET("/orders/:orderId", noStore, checkout.GetOrder)
+		webGroup.GET("/orders/:orderId/prepaid-status", noStore, checkout.GetOrderPrepaidStatus)
+		webGroup.GET("/orders/:orderId/tracking", noStore, checkout.GetOrderTracking)
+		webGroup.GET("/orders/:orderId/cod/notifications", noStore, checkout.TriggerCODNotifications)
 
 		webGroup.POST("/ipg/payhere/initiate", sensitiveWriteLimit, checkout.PayHereInitiate)
 		webGroup.POST("/ipg/payhere/initiate-shipping-prepaid", sensitiveWriteLimit, checkout.PayHereInitiate)
@@ -637,13 +646,13 @@ func registerWebRoutes(
 		webGroup.POST("/ipg/koko/notify", checkout.KokoNotify)
 		webGroup.POST("/ipg/koko/verify", sensitiveWriteLimit, checkout.KokoVerify)
 
-		webGroup.GET("/customers/addresses", checkout.CustomerAddressesGet)
+		webGroup.GET("/customers/addresses", noStore, checkout.CustomerAddressesGet)
 		webGroup.POST("/customers/addresses", checkout.CustomerAddressesPost)
-		webGroup.GET("/customers/autofill", checkout.CustomerAutofill)
+		webGroup.GET("/customers/autofill", noStore, checkout.CustomerAutofill)
 
-		webGroup.GET("/storefront-media", webSettings.ListStorefrontMedia)
-		webGroup.GET("/config/navigation", webSettings.GetNavigation)
-		webGroup.GET("/settings", webSettings.GetSettings)
+		webGroup.GET("/storefront-media", refReadCache, webSettings.ListStorefrontMedia)
+		webGroup.GET("/config/navigation", refReadCache, webSettings.GetNavigation)
+		webGroup.GET("/settings", refReadCache, webSettings.GetSettings)
 		webGroup.POST("/shipping/calculate", webSettings.CalculateShipping)
 	}
 }

@@ -33,11 +33,12 @@ func Success(c *gin.Context, status int, data any, message string) {
 	})
 }
 
-// Error writes a standardized error envelope.
+// Error writes a standardized error envelope and prevents error responses from being cached.
 func Error(c *gin.Context, status int, message string, errDetail any) {
 	if message == "" {
 		message = http.StatusText(status)
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(status, Envelope{
 		Success: false,
 		Message: message,

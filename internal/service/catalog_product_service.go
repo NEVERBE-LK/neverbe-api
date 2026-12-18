@@ -90,6 +90,7 @@ func (s *CatalogService) CreateProduct(ctx context.Context, input domain.Product
 		return nil, apperror.Internal("Failed to create product", err)
 	}
 	created.Gender = deriveGenderFromTags(created.Tags)
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -172,6 +173,7 @@ func (s *CatalogService) UpdateProduct(ctx context.Context, ref string, input do
 		return nil, apperror.Internal("Failed to update product", err)
 	}
 	saved.Gender = deriveGenderFromTags(saved.Tags)
+	s.InvalidateCache()
 	return saved, nil
 }
 
@@ -182,6 +184,7 @@ func (s *CatalogService) DeleteProduct(ctx context.Context, ref string) error {
 	if err := s.repo.SoftDeleteProduct(ctx, ref); err != nil {
 		return apperror.Internal("Failed to delete product", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -189,30 +192,32 @@ func (s *CatalogService) GetProductDropdown(ctx context.Context) ([]domain.Produ
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	t := true
-	all, err := s.repo.QueryProducts(ctx, domain.ProductFilter{Status: &t, Listing: &t})
-	if err != nil {
-		return nil, apperror.Internal("Failed to load product dropdown", err)
-	}
-	out := make([]domain.ProductDropdownOption, 0, len(all))
-	for _, p := range all {
-		buying := 0.0
-		if p.BuyingPrice != nil {
-			buying = *p.BuyingPrice
+	return s.prodDropdownCache.GetOrLoad(ctx, "erp_product_dropdown", func(ctx context.Context) ([]domain.ProductDropdownOption, error) {
+		t := true
+		all, err := s.repo.QueryProducts(ctx, domain.ProductFilter{Status: &t, Listing: &t})
+		if err != nil {
+			return nil, apperror.Internal("Failed to load product dropdown", err)
 		}
-		out = append(out, domain.ProductDropdownOption{
-			ID:             p.ID,
-			Label:          p.Name,
-			BuyingPrice:    buying,
-			SellingPrice:   p.SellingPrice,
-			Variants:       p.Variants,
-			AvailableSizes: p.AvailableSizes,
-			Thumbnail:      p.Thumbnail,
-			Brand:          p.Brand,
-			Category:       p.Category,
-		})
-	}
-	return out, nil
+		out := make([]domain.ProductDropdownOption, 0, len(all))
+		for _, p := range all {
+			buying := 0.0
+			if p.BuyingPrice != nil {
+				buying = *p.BuyingPrice
+			}
+			out = append(out, domain.ProductDropdownOption{
+				ID:             p.ID,
+				Label:          p.Name,
+				BuyingPrice:    buying,
+				SellingPrice:   p.SellingPrice,
+				Variants:       p.Variants,
+				AvailableSizes: p.AvailableSizes,
+				Thumbnail:      p.Thumbnail,
+				Brand:          p.Brand,
+				Category:       p.Category,
+			})
+		}
+		return out, nil
+	})
 }
 
 func (s *CatalogService) GetPopularProducts(ctx context.Context, startDate, endDate string, limit int) ([]domain.PopularItem, error) {
@@ -363,6 +368,7 @@ func (s *CatalogService) DeleteVariant(ctx context.Context, productRef, variantR
 	if !deleted {
 		return apperror.NotFound("Variant not found or already deleted")
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -400,92 +406,108 @@ func (s *CatalogService) ListWebProducts(ctx context.Context, f domain.ProductFi
 	f.Listing = &t
 	f.ActiveVarSec = true
 
-	all, err := s.repo.QueryProducts(ctx, f)
-	if err != nil {
-		return domain.ProductListResult{}, apperror.Internal("Failed to load products", err)
-	}
-	if f.OnlyNew && len(all) == 0 && f.Page <= 1 {
-		f.OnlyNew = false
-		all, err = s.repo.QueryProducts(ctx, f)
+	cacheKey := webFilterCacheKey(f)
+	return s.webListCache.GetOrLoad(ctx, cacheKey, func(ctx context.Context) (domain.ProductListResult, error) {
+		var all []domain.Product
+		var err error
+		if f.Brand == "" && f.Category == "" && f.InStock == nil && !f.OnlyNew {
+			all, err = s.getActiveWebCatalog(ctx)
+		} else {
+			all, err = s.repo.QueryProducts(ctx, f)
+			if err != nil {
+				return domain.ProductListResult{}, apperror.Internal("Failed to load products", err)
+			}
+			if f.OnlyNew && len(all) == 0 && f.Page <= 1 {
+				fallback := f
+				fallback.OnlyNew = false
+				all, err = s.getActiveWebCatalogFiltered(ctx, fallback)
+			}
+		}
 		if err != nil {
 			return domain.ProductListResult{}, apperror.Internal("Failed to load products", err)
 		}
-	}
 
-	if f.OnlyDeals {
-		promoRefs, _ := s.repo.FindActivePromoProductRefs(ctx)
-		deals := make([]domain.Product, 0, len(all))
-		for _, p := range all {
-			if p.Discount > 0 || promoRefs[p.ID] {
-				deals = append(deals, p)
+		if f.OnlyDeals {
+			promoRefs, _ := s.getActivePromoProductRefs(ctx)
+			deals := make([]domain.Product, 0, len(all))
+			for _, p := range all {
+				if p.Discount > 0 || promoRefs[p.ID] {
+					deals = append(deals, p)
+				}
 			}
+			all = deals
 		}
-		all = deals
-	}
 
-	filtered := filterWebProducts(all, f)
-	total := len(filtered)
-	paged := paginateProducts(filtered, f.Page, f.Size)
-	enriched := s.enrichWebProducts(ctx, paged)
+		filtered := filterWebProducts(all, f)
+		total := len(filtered)
+		paged := paginateProducts(filtered, f.Page, f.Size)
+		enriched := s.enrichWebProducts(ctx, paged)
+		slimmed := slimWebProducts(enriched)
 
-	return domain.ProductListResult{
-		DataList: enriched,
-		Total:    total,
-		RowCount: total,
-	}, nil
+		return domain.ProductListResult{
+			DataList: slimmed,
+			Total:    total,
+			RowCount: total,
+		}, nil
+	})
 }
 
 func (s *CatalogService) GetWebHotProducts(ctx context.Context) (domain.ProductListResult, error) {
 	if err := s.requireRepo(); err != nil {
 		return domain.ProductListResult{}, err
 	}
-	end := time.Now().UTC()
-	start := end.AddDate(0, 0, -30)
-	topRows, err := s.repo.FindTopSoldProductRefs(ctx, start, end, 10)
-	if err != nil {
-		return domain.ProductListResult{}, apperror.Internal("Failed to load hot products", err)
-	}
-	if len(topRows) == 0 {
-		return domain.ProductListResult{DataList: []domain.Product{}, Total: 0}, nil
-	}
+	return s.webListCache.GetOrLoad(ctx, "hot_products", func(ctx context.Context) (domain.ProductListResult, error) {
+		end := time.Now().UTC()
+		start := end.AddDate(0, 0, -30)
+		topRows, err := s.repo.FindTopSoldProductRefs(ctx, start, end, 10)
+		if err != nil {
+			return domain.ProductListResult{}, apperror.Internal("Failed to load hot products", err)
+		}
+		if len(topRows) == 0 {
+			return domain.ProductListResult{DataList: []domain.Product{}, Total: 0}, nil
+		}
 
-	refs := make([]string, 0, len(topRows))
-	for _, r := range topRows {
-		refs = append(refs, r.Ref)
-	}
-	products, err := s.repo.FindProductsByRefs(ctx, refs, true)
-	if err != nil {
-		return domain.ProductListResult{}, apperror.Internal("Failed to load hot products", err)
-	}
-	prodByRef := make(map[string]domain.Product, len(products))
-	for _, p := range products {
-		if p.Listing && p.Status && len(p.Variants) > 0 {
-			prodByRef[p.ID] = p
+		refs := make([]string, 0, len(topRows))
+		for _, r := range topRows {
+			refs = append(refs, r.Ref)
 		}
-	}
-	ordered := make([]domain.Product, 0, len(topRows))
-	for _, row := range topRows {
-		if p, ok := prodByRef[row.Ref]; ok {
-			ordered = append(ordered, p)
+		products, err := s.repo.FindProductsByRefs(ctx, refs, true)
+		if err != nil {
+			return domain.ProductListResult{}, apperror.Internal("Failed to load hot products", err)
 		}
-	}
-	enriched := s.enrichWebProducts(ctx, ordered)
-	return domain.ProductListResult{DataList: enriched, Total: len(enriched)}, nil
+		prodByRef := make(map[string]domain.Product, len(products))
+		for _, p := range products {
+			if p.Listing && p.Status && len(p.Variants) > 0 {
+				prodByRef[p.ID] = p
+			}
+		}
+		ordered := make([]domain.Product, 0, len(topRows))
+		for _, row := range topRows {
+			if p, ok := prodByRef[row.Ref]; ok {
+				ordered = append(ordered, p)
+			}
+		}
+		enriched := s.enrichWebProducts(ctx, ordered)
+		slimmed := slimWebProducts(enriched)
+		return domain.ProductListResult{DataList: slimmed, Total: len(slimmed)}, nil
+	})
 }
 
 func (s *CatalogService) GetWebProductByID(ctx context.Context, ref string) (*domain.Product, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	p, err := s.repo.FindProductByRef(ctx, ref, true, true)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, apperror.NotFound("Product not found")
-	}
-	if err != nil {
-		return nil, apperror.Internal("Failed to load product", err)
-	}
-	enriched := s.enrichWebProducts(ctx, []domain.Product{*p})
-	return &enriched[0], nil
+	return s.webProductCache.GetOrLoad(ctx, ref, func(ctx context.Context) (*domain.Product, error) {
+		p, err := s.repo.FindProductByRef(ctx, ref, true, true)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, apperror.NotFound("Product not found")
+		}
+		if err != nil {
+			return nil, apperror.Internal("Failed to load product", err)
+		}
+		enriched := s.enrichWebProducts(ctx, []domain.Product{*p})
+		return &enriched[0], nil
+	})
 }
 
 func (s *CatalogService) GetWebSimilarProducts(ctx context.Context, ref string, limit int) ([]domain.Product, error) {
@@ -495,43 +517,45 @@ func (s *CatalogService) GetWebSimilarProducts(ctx context.Context, ref string, 
 	if limit <= 0 {
 		limit = 8
 	}
-	target, err := s.repo.FindProductByRef(ctx, ref, true, true)
-	if errors.Is(err, sql.ErrNoRows) {
-		return []domain.Product{}, nil
-	}
-	if err != nil {
-		return nil, apperror.Internal("Failed to load similar products", err)
-	}
-
-	t := true
-	all, err := s.repo.QueryProducts(ctx, domain.ProductFilter{Status: &t, Listing: &t, ActiveVarSec: true})
-	if err != nil {
-		return nil, apperror.Internal("Failed to load similar products", err)
-	}
-
-	targetCat := strings.ToLower(target.Category)
-	targetBrand := strings.ToLower(target.Brand)
-	matches := make([]domain.Product, 0, limit)
-	for _, p := range all {
-		if p.ID == ref || len(p.Variants) == 0 {
-			continue
+	cacheKey := fmt.Sprintf("%s|%d", ref, limit)
+	return s.webSimilarCache.GetOrLoad(ctx, cacheKey, func(ctx context.Context) ([]domain.Product, error) {
+		target, err := s.GetWebProductByID(ctx, ref)
+		if err != nil {
+			if appErr, ok := apperror.As(err); ok && appErr.Code == http.StatusNotFound {
+				return []domain.Product{}, nil
+			}
+			return nil, apperror.Internal("Failed to load similar products", err)
 		}
-		if (targetCat != "" && strings.ToLower(p.Category) == targetCat) ||
-			(targetBrand != "" && strings.ToLower(p.Brand) == targetBrand) {
-			matches = append(matches, p)
-			if len(matches) >= limit {
-				break
+
+		all, err := s.getActiveWebCatalog(ctx)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load similar products", err)
+		}
+
+		targetCat := strings.ToLower(target.Category)
+		targetBrand := strings.ToLower(target.Brand)
+		matches := make([]domain.Product, 0, limit)
+		for _, p := range all {
+			if p.ID == ref || len(p.Variants) == 0 {
+				continue
+			}
+			if (targetCat != "" && strings.ToLower(p.Category) == targetCat) ||
+				(targetBrand != "" && strings.ToLower(p.Brand) == targetBrand) {
+				matches = append(matches, p)
+				if len(matches) >= limit {
+					break
+				}
 			}
 		}
-	}
-	return s.enrichWebProducts(ctx, matches), nil
+		return slimWebProducts(s.enrichWebProducts(ctx, matches)), nil
+	})
 }
 
 func (s *CatalogService) GetWebStock(ctx context.Context, productRef, variantRef, size string) (int, error) {
 	if err := s.requireRepo(); err != nil {
 		return 0, err
 	}
-	stockRef := s.repo.GetOnlineStockRef(ctx)
+	stockRef := s.getOnlineStockRef(ctx)
 	if variantRef == "null" {
 		variantRef = ""
 	}
@@ -549,7 +573,7 @@ func (s *CatalogService) GetWebBatchStock(ctx context.Context, productRef, varia
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	stockRef := s.repo.GetOnlineStockRef(ctx)
+	stockRef := s.getOnlineStockRef(ctx)
 	if variantRef == "null" {
 		variantRef = ""
 	}
@@ -569,15 +593,97 @@ func (s *CatalogService) GetWebBatchStock(ctx context.Context, productRef, varia
 
 // ==================== Helpers ====================
 
+func (s *CatalogService) getActiveWebCatalog(ctx context.Context) ([]domain.Product, error) {
+	return s.webCatalogCache.GetOrLoad(ctx, "all_web", func(ctx context.Context) ([]domain.Product, error) {
+		t := true
+		return s.repo.QueryProducts(ctx, domain.ProductFilter{Status: &t, Listing: &t, ActiveVarSec: true})
+	})
+}
+
+func (s *CatalogService) getActiveWebCatalogFiltered(ctx context.Context, f domain.ProductFilter) ([]domain.Product, error) {
+	if f.Brand == "" && f.Category == "" && f.InStock == nil && !f.OnlyNew {
+		return s.getActiveWebCatalog(ctx)
+	}
+	return s.repo.QueryProducts(ctx, f)
+}
+
+func (s *CatalogService) getOnlineStockRef(ctx context.Context) string {
+	ref, err := s.refCache.GetOrLoad(ctx, "online_stock_ref", func(ctx context.Context) (string, error) {
+		return s.repo.GetOnlineStockRef(ctx), nil
+	})
+	if err != nil || ref == "" {
+		return "MAIN"
+	}
+	return ref
+}
+
+func (s *CatalogService) getApprovedPOProductRefs(ctx context.Context) (map[string]bool, error) {
+	return s.refSetCache.GetOrLoad(ctx, "approved_po", func(ctx context.Context) (map[string]bool, error) {
+		return s.repo.FindApprovedPOProductRefs(ctx)
+	})
+}
+
+func (s *CatalogService) getActivePromoProductRefs(ctx context.Context) (map[string]bool, error) {
+	return s.refSetCache.GetOrLoad(ctx, "active_promo", func(ctx context.Context) (map[string]bool, error) {
+		return s.repo.FindActivePromoProductRefs(ctx)
+	})
+}
+
+func webFilterCacheKey(f domain.ProductFilter) string {
+	inStockStr := ""
+	if f.InStock != nil {
+		if *f.InStock {
+			inStockStr = "1"
+		} else {
+			inStockStr = "0"
+		}
+	}
+	return fmt.Sprintf("p=%d|s=%d|q=%s|b=%s|c=%s|in=%s|t=%s|sz=%s|g=%s|new=%t|deals=%t",
+		f.Page, f.Size, f.Search, strings.ToLower(f.Brand), strings.ToLower(f.Category),
+		inStockStr, strings.Join(f.Tags, ","), strings.Join(f.Sizes, ","),
+		f.Gender, f.OnlyNew, f.OnlyDeals)
+}
+
+// slimWebProducts strips heavyweight detail-only fields (description, secondary variant gallery images,
+// and internal tag metadata) from list/card responses to minimize payload bytes over slow connections.
+func slimWebProducts(products []domain.Product) []domain.Product {
+	out := make([]domain.Product, len(products))
+	for i, p := range products {
+		p.Description = ""
+		p.NameLower = ""
+		p.Tags = []string{}
+		p.Gender = nil
+		p.Occasion = nil
+		p.Style = nil
+		p.Season = nil
+		p.Fit = ""
+		p.Material = ""
+		p.AvailableSizes = []string{}
+		if len(p.Variants) > 0 {
+			slimVars := make([]domain.ProductVariant, len(p.Variants))
+			for j, v := range p.Variants {
+				v.Sizes = []string{}
+				if len(v.Images) > 1 {
+					v.Images = []domain.ImageInfo{v.Images[0]}
+				}
+				slimVars[j] = v
+			}
+			p.Variants = slimVars
+		}
+		out[i] = p
+	}
+	return out
+}
+
 func (s *CatalogService) enrichWebProducts(ctx context.Context, products []domain.Product) []domain.Product {
-	approvedPO, _ := s.repo.FindApprovedPOProductRefs(ctx)
+	approvedPO, _ := s.getApprovedPOProductRefs(ctx)
 	productRefs := make([]string, 0, len(products))
 	for _, p := range products {
 		if p.ID != "" {
 			productRefs = append(productRefs, p.ID)
 		}
 	}
-	onlineStockRef := s.repo.GetOnlineStockRef(ctx)
+	onlineStockRef := s.getOnlineStockRef(ctx)
 	liveStock, err := s.repo.FindPositiveOnlineStockByProductRefs(ctx, productRefs, onlineStockRef)
 	hasLiveStock := err == nil
 	ninetyDaysAgo := time.Now().UTC().AddDate(0, 0, -90)

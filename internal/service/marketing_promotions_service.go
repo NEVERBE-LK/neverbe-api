@@ -34,11 +34,13 @@ func (s *MarketingService) ListActivePromotions(ctx context.Context) ([]domain.P
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, _, err := s.repo.ListPromotions(ctx, 1, 100, "", "", "", true)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load active promotions", err)
-	}
-	return list, nil
+	return s.promosCache.GetOrLoad(ctx, "active_promotions", func(ctx context.Context) ([]domain.Promotion, error) {
+		list, _, err := s.repo.ListPromotions(ctx, 1, 100, "", "", "", true)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load active promotions", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *MarketingService) GetPromotion(ctx context.Context, id string) (*domain.Promotion, error) {
@@ -85,6 +87,7 @@ func (s *MarketingService) CreatePromotion(ctx context.Context, input domain.Pro
 	if err != nil {
 		return nil, apperror.Internal("Failed to create promotion", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -175,6 +178,7 @@ func (s *MarketingService) UpdatePromotion(ctx context.Context, id string, patch
 	if err != nil {
 		return nil, apperror.Internal("Failed to update promotion", err)
 	}
+	s.InvalidateCache()
 	return updated, nil
 }
 
@@ -189,6 +193,7 @@ func (s *MarketingService) DeletePromotion(ctx context.Context, id string) error
 	if err != nil {
 		return apperror.Internal("Failed to delete promotion", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 

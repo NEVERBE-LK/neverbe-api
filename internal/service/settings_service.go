@@ -26,11 +26,46 @@ type SettingsService struct {
 	repo        *repository.SettingsRepository
 	catalogRepo *repository.CatalogRepository
 	r2          *storage.R2Client
+
+	erpSettingsCache *ttlCache[string, map[string]any]
+	navCache         *ttlCache[string, domain.NavigationConfig]
+	mediaCache       *ttlCache[string, []domain.StorefrontMedia]
+	shippingCache    *ttlCache[string, []domain.ShippingRule]
 }
 
 // NewSettingsService creates a SettingsService.
 func NewSettingsService(repo *repository.SettingsRepository, catalogRepo *repository.CatalogRepository, r2 *storage.R2Client) *SettingsService {
-	return &SettingsService{repo: repo, catalogRepo: catalogRepo, r2: r2}
+	return &SettingsService{
+		repo:             repo,
+		catalogRepo:      catalogRepo,
+		r2:               r2,
+		erpSettingsCache: newTTLCache[string, map[string]any](0),
+		navCache:         newTTLCache[string, domain.NavigationConfig](0),
+		mediaCache:       newTTLCache[string, []domain.StorefrontMedia](0),
+		shippingCache:    newTTLCache[string, []domain.ShippingRule](0),
+	}
+}
+
+// SetCacheTTL configures in-memory read cache TTLs for settings/navigation/media (0 disables caching).
+func (s *SettingsService) SetCacheTTL(ttl time.Duration) {
+	if s.erpSettingsCache == nil {
+		return
+	}
+	s.erpSettingsCache.SetTTL(ttl)
+	s.navCache.SetTTL(ttl)
+	s.mediaCache.SetTTL(ttl)
+	s.shippingCache.SetTTL(ttl)
+}
+
+// InvalidateCache clears cached settings, navigation, media, and shipping rules after mutations.
+func (s *SettingsService) InvalidateCache() {
+	if s.erpSettingsCache == nil {
+		return
+	}
+	s.erpSettingsCache.InvalidateAll()
+	s.navCache.InvalidateAll()
+	s.mediaCache.InvalidateAll()
+	s.shippingCache.InvalidateAll()
 }
 
 func (s *SettingsService) requireRepo() error {
@@ -46,25 +81,28 @@ func (s *SettingsService) GetERPSettings(ctx context.Context) (map[string]any, e
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	data, err := s.repo.GetAppSetting(ctx, "erp_settings")
-	if errors.Is(err, sql.ErrNoRows) {
-		return map[string]any{
-			"defaultStockId": "",
-			"onlineStockId":  "",
-			"ecommerce":      map[string]any{"enable": false},
-			"pos":            map[string]any{"enable": false},
-		}, nil
-	}
-	if err != nil {
-		return nil, apperror.Internal("Failed to load ERP settings", err)
-	}
-	return data, nil
+	return s.erpSettingsCache.GetOrLoad(ctx, "erp_settings", func(ctx context.Context) (map[string]any, error) {
+		data, err := s.repo.GetAppSetting(ctx, "erp_settings")
+		if errors.Is(err, sql.ErrNoRows) {
+			return map[string]any{
+				"defaultStockId": "",
+				"onlineStockId":  "",
+				"ecommerce":      map[string]any{"enable": false},
+				"pos":            map[string]any{"enable": false},
+			}, nil
+		}
+		if err != nil {
+			return nil, apperror.Internal("Failed to load ERP settings", err)
+		}
+		return data, nil
+	})
 }
 
 func (s *SettingsService) UpdateERPSettings(ctx context.Context, patch map[string]any) error {
 	if err := s.requireRepo(); err != nil {
 		return err
 	}
+	s.erpSettingsCache.InvalidateAll()
 	existing, _ := s.GetERPSettings(ctx)
 	for k, v := range patch {
 		existing[k] = v
@@ -72,6 +110,7 @@ func (s *SettingsService) UpdateERPSettings(ctx context.Context, patch map[strin
 	if err := s.repo.UpsertAppSetting(ctx, "erp_settings", "app_settings", existing); err != nil {
 		return apperror.Internal("Failed to update ERP settings", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -133,23 +172,25 @@ func (s *SettingsService) GetNavigationConfig(ctx context.Context) (domain.Navig
 	if err := s.requireRepo(); err != nil {
 		return domain.NavigationConfig{}, err
 	}
-	raw, err := s.repo.GetAppSetting(ctx, "site_navigation")
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NavigationConfig{MainNav: []map[string]any{}, FooterNav: []map[string]any{}}, nil
-	}
-	if err != nil {
-		return domain.NavigationConfig{}, apperror.Internal("Failed to load navigation config", err)
-	}
-	b, _ := json.Marshal(raw)
-	var cfg domain.NavigationConfig
-	_ = json.Unmarshal(b, &cfg)
-	if cfg.MainNav == nil {
-		cfg.MainNav = []map[string]any{}
-	}
-	if cfg.FooterNav == nil {
-		cfg.FooterNav = []map[string]any{}
-	}
-	return cfg, nil
+	return s.navCache.GetOrLoad(ctx, "site_navigation", func(ctx context.Context) (domain.NavigationConfig, error) {
+		raw, err := s.repo.GetAppSetting(ctx, "site_navigation")
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.NavigationConfig{MainNav: []map[string]any{}, FooterNav: []map[string]any{}}, nil
+		}
+		if err != nil {
+			return domain.NavigationConfig{}, apperror.Internal("Failed to load navigation config", err)
+		}
+		b, _ := json.Marshal(raw)
+		var cfg domain.NavigationConfig
+		_ = json.Unmarshal(b, &cfg)
+		if cfg.MainNav == nil {
+			cfg.MainNav = []map[string]any{}
+		}
+		if cfg.FooterNav == nil {
+			cfg.FooterNav = []map[string]any{}
+		}
+		return cfg, nil
+	})
 }
 
 func (s *SettingsService) SaveNavigationConfig(ctx context.Context, cfg domain.NavigationConfig) error {
@@ -159,6 +200,7 @@ func (s *SettingsService) SaveNavigationConfig(ctx context.Context, cfg domain.N
 	if err := s.repo.UpsertAppSetting(ctx, "site_navigation", "site_config", cfg); err != nil {
 		return apperror.Internal("Failed to save navigation config", err)
 	}
+	s.navCache.InvalidateAll()
 	return nil
 }
 
@@ -231,11 +273,14 @@ func (s *SettingsService) ListStorefrontMedia(ctx context.Context, slot string, 
 	if cleanSlot != "" && !allowedMediaSlots[cleanSlot] {
 		return nil, apperror.BadRequest("Invalid media slot filter")
 	}
-	list, err := s.repo.ListStorefrontMedia(ctx, cleanSlot, activeOnly)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load storefront media", err)
-	}
-	return list, nil
+	key := fmt.Sprintf("%s|%t", cleanSlot, activeOnly)
+	return s.mediaCache.GetOrLoad(ctx, key, func(ctx context.Context) ([]domain.StorefrontMedia, error) {
+		list, err := s.repo.ListStorefrontMedia(ctx, cleanSlot, activeOnly)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load storefront media", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *SettingsService) CreateStorefrontMedia(ctx context.Context, input domain.StorefrontMedia, file *httputil.UploadedFile) (*domain.StorefrontMedia, error) {
@@ -270,6 +315,7 @@ func (s *SettingsService) CreateStorefrontMedia(ctx context.Context, input domai
 	if err != nil {
 		return nil, apperror.Internal("Failed to save storefront media", err)
 	}
+	s.mediaCache.InvalidateAll()
 	return created, nil
 }
 
@@ -333,6 +379,7 @@ func (s *SettingsService) UpdateStorefrontMedia(ctx context.Context, ref string,
 	if oldImageToDelete != "" {
 		s.deleteR2ByURL(ctx, oldImageToDelete)
 	}
+	s.mediaCache.InvalidateAll()
 	return updated, nil
 }
 
@@ -351,6 +398,7 @@ func (s *SettingsService) DeleteStorefrontMedia(ctx context.Context, ref string)
 		return apperror.Internal("Failed to delete storefront media item", err)
 	}
 	s.deleteR2ByURL(ctx, item.ImageURL)
+	s.mediaCache.InvalidateAll()
 	return nil
 }
 
@@ -381,6 +429,7 @@ func (s *SettingsService) CreateShippingRule(ctx context.Context, sr domain.Ship
 	if err != nil {
 		return "", apperror.Internal("Failed to create shipping rule", err)
 	}
+	s.shippingCache.InvalidateAll()
 	return createdRef, nil
 }
 
@@ -423,6 +472,7 @@ func (s *SettingsService) UpdateShippingRule(ctx context.Context, ref string, pa
 	if err := s.repo.UpdateShippingRule(ctx, ref, updated); err != nil {
 		return apperror.Internal("Failed to update shipping rule", err)
 	}
+	s.shippingCache.InvalidateAll()
 	return nil
 }
 
@@ -438,6 +488,7 @@ func (s *SettingsService) DeleteShippingRule(ctx context.Context, ref string) er
 	if err := s.repo.DeleteShippingRule(ctx, ref); err != nil {
 		return apperror.Internal("Failed to delete shipping rule", err)
 	}
+	s.shippingCache.InvalidateAll()
 	return nil
 }
 
@@ -452,15 +503,35 @@ func (s *SettingsService) CalculateShippingCost(ctx context.Context, items []str
 		return 0, err
 	}
 
+	refs := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		if it.ItemID == "" {
+			continue
+		}
+		if _, ok := seen[it.ItemID]; !ok {
+			seen[it.ItemID] = struct{}{}
+			refs = append(refs, it.ItemID)
+		}
+	}
+	weightByRef := make(map[string]float64, len(refs))
+	if s.catalogRepo != nil && len(refs) > 0 {
+		if products, err := s.catalogRepo.FindProductsByRefs(ctx, refs, false); err == nil {
+			for _, p := range products {
+				if p.Weight > 0 {
+					weightByRef[p.ID] = p.Weight
+				}
+			}
+		}
+	}
+
 	totalWeightKg := 0.0
 	totalItems := 0
 	for _, it := range items {
 		totalItems += it.Quantity
 		weightGrams := 1000.0
-		if s.catalogRepo != nil && it.ItemID != "" {
-			if p, err := s.catalogRepo.FindProductByRef(ctx, it.ItemID, false, false); err == nil && p.Weight > 0 {
-				weightGrams = p.Weight
-			}
+		if w, ok := weightByRef[it.ItemID]; ok && w > 0 {
+			weightGrams = w
 		}
 		totalWeightKg += (weightGrams / 1000.0) * float64(it.Quantity)
 	}
@@ -473,13 +544,20 @@ func (s *SettingsService) CalculateShippingFromWeight(ctx context.Context, total
 	if err := s.requireRepo(); err != nil {
 		return 0, err
 	}
-	return CalculateShippingWithRepo(ctx, s.repo, totalWeightKg, totalItems)
+	if totalItems <= 0 {
+		return 0, nil
+	}
+	rules, err := s.shippingCache.GetOrLoad(ctx, "active_shipping_rules", func(ctx context.Context) ([]domain.ShippingRule, error) {
+		return s.repo.ListShippingRules(ctx, true)
+	})
+	if err != nil {
+		return 0, apperror.Internal("Failed to load active shipping rules", err)
+	}
+	return computeShippingFromRules(rules, totalWeightKg, totalItems), nil
 }
 
 // CalculateShippingWithRepo resolves active weight-based shipping fees using the shared repository rules.
 func CalculateShippingWithRepo(ctx context.Context, repo *repository.SettingsRepository, totalWeightKg float64, totalItems int) (float64, error) {
-	const flatRate1 = 380.0
-	const flatRate2 = 500.0
 	if totalItems <= 0 {
 		return 0, nil
 	}
@@ -487,25 +565,32 @@ func CalculateShippingWithRepo(ctx context.Context, repo *repository.SettingsRep
 	if err != nil {
 		return 0, apperror.Internal("Failed to load active shipping rules", err)
 	}
+	return computeShippingFromRules(rules, totalWeightKg, totalItems), nil
+}
+
+func computeShippingFromRules(rules []domain.ShippingRule, totalWeightKg float64, totalItems int) float64 {
+	const flatRate1 = 380.0
+	const flatRate2 = 500.0
 	if len(rules) == 0 {
 		if totalItems == 1 {
-			return flatRate1, nil
+			return flatRate1
 		}
-		return flatRate2, nil
+		return flatRate2
 	}
 	for _, r := range rules {
 		if totalWeightKg >= r.MinWeight && totalWeightKg < r.MaxWeight {
-			return computeRuleRate(r, totalWeightKg), nil
+			return computeRuleRate(r, totalWeightKg)
 		}
 	}
-	sort.Slice(rules, func(i, j int) bool { return rules[i].MaxWeight > rules[j].MaxWeight })
-	if totalWeightKg >= rules[0].MaxWeight {
-		return computeRuleRate(rules[0], totalWeightKg), nil
+	ordered := append([]domain.ShippingRule(nil), rules...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].MaxWeight > ordered[j].MaxWeight })
+	if totalWeightKg >= ordered[0].MaxWeight {
+		return computeRuleRate(ordered[0], totalWeightKg)
 	}
 	if totalItems == 1 {
-		return flatRate1, nil
+		return flatRate1
 	}
-	return flatRate2, nil
+	return flatRate2
 }
 
 func computeRuleRate(r domain.ShippingRule, totalWeightKg float64) float64 {

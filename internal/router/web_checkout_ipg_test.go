@@ -55,6 +55,12 @@ func TestWebCatalogAndNavigation(t *testing.T) {
 	if _, leaked := prodResp.DataList[0]["buyingPrice"]; leaked {
 		t.Fatalf("buyingPrice must be omitted on public web product endpoint")
 	}
+	if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "public") || !strings.Contains(cc, "s-maxage=") {
+		t.Fatalf("expected public Cache-Control on /web/products, got %q", cc)
+	}
+	if desc, _ := prodResp.DataList[0]["description"].(string); desc != "" {
+		t.Fatalf("expected slimmed list response without description, got %q", desc)
+	}
 
 	for _, ep := range []string{
 		"/api/v1/web/products/new",
@@ -70,9 +76,23 @@ func TestWebCatalogAndNavigation(t *testing.T) {
 		"/api/v1/web/settings",
 		"/api/v1/web/payment-methods",
 	} {
-		if rw := env.doReq(http.MethodGet, ep, "", nil, ""); rw.Code != http.StatusOK {
+		rw := env.doReq(http.MethodGet, ep, "", nil, "")
+		if rw.Code != http.StatusOK {
 			t.Fatalf("GET %s failed: %d (%s)", ep, rw.Code, rw.Body.String())
 		}
+		if cc := rw.Header().Get("Cache-Control"); !strings.Contains(cc, "public") {
+			t.Fatalf("expected public Cache-Control on %s, got %q", ep, cc)
+		}
+	}
+
+	// Live stock & error responses must never be cached
+	invW := env.doReq(http.MethodGet, "/api/v1/web/inventory?productId=p1&variantId=v1&size=42", "", nil, "")
+	if cc := invW.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on /web/inventory, got %q", cc)
+	}
+	missingW := env.doReq(http.MethodGet, "/api/v1/web/products/nonexistent-ref", "", nil, "")
+	if missingW.Code != http.StatusNotFound || missingW.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected 404 with no-store on missing product, got %d (%q)", missingW.Code, missingW.Header().Get("Cache-Control"))
 	}
 
 	shipW := env.doReq(http.MethodPost, "/api/v1/web/shipping/calculate", "", mustJSON(map[string]any{

@@ -13,17 +13,80 @@ import (
 	"server/internal/repository"
 	"server/internal/storage"
 	"strings"
+	"time"
 )
 
 // CatalogService handles ERP master catalog & public Web catalog business logic.
 type CatalogService struct {
 	repo *repository.CatalogRepository
 	r2   *storage.R2Client
+
+	brandsCache        *ttlCache[string, []domain.Brand]
+	brandDropdownCache *ttlCache[string, []domain.BrandDropdownOption]
+	dropdownCache      *ttlCache[string, []domain.DropdownOption]
+	refCache           *ttlCache[string, string]
+	refSetCache        *ttlCache[string, map[string]bool]
+	webCatalogCache    *ttlCache[string, []domain.Product]
+	webListCache       *ttlCache[string, domain.ProductListResult]
+	webProductCache    *ttlCache[string, *domain.Product]
+	webSimilarCache    *ttlCache[string, []domain.Product]
+	prodDropdownCache  *ttlCache[string, []domain.ProductDropdownOption]
 }
 
 // NewCatalogService creates a CatalogService.
 func NewCatalogService(repo *repository.CatalogRepository, r2 *storage.R2Client) *CatalogService {
-	return &CatalogService{repo: repo, r2: r2}
+	return &CatalogService{
+		repo:               repo,
+		r2:                 r2,
+		brandsCache:        newTTLCache[string, []domain.Brand](0),
+		brandDropdownCache: newTTLCache[string, []domain.BrandDropdownOption](0),
+		dropdownCache:      newTTLCache[string, []domain.DropdownOption](0),
+		refCache:           newTTLCache[string, string](0),
+		refSetCache:        newTTLCache[string, map[string]bool](0),
+		webCatalogCache:    newTTLCache[string, []domain.Product](0),
+		webListCache:       newTTLCache[string, domain.ProductListResult](0),
+		webProductCache:    newTTLCache[string, *domain.Product](0),
+		webSimilarCache:    newTTLCache[string, []domain.Product](0),
+		prodDropdownCache:  newTTLCache[string, []domain.ProductDropdownOption](0),
+	}
+}
+
+// SetCacheTTL configures in-memory read cache TTLs for catalog reads (0 disables caching).
+func (s *CatalogService) SetCacheTTL(ttl time.Duration) {
+	if s.brandsCache == nil {
+		return
+	}
+	refTTL := ttl
+	if ttl > 0 && ttl < 60*time.Second {
+		refTTL = 60 * time.Second
+	}
+	s.brandsCache.SetTTL(refTTL)
+	s.brandDropdownCache.SetTTL(refTTL)
+	s.dropdownCache.SetTTL(refTTL)
+	s.refCache.SetTTL(refTTL)
+	s.refSetCache.SetTTL(ttl)
+	s.webCatalogCache.SetTTL(ttl)
+	s.webListCache.SetTTL(ttl)
+	s.webProductCache.SetTTL(ttl)
+	s.webSimilarCache.SetTTL(ttl)
+	s.prodDropdownCache.SetTTL(ttl)
+}
+
+// InvalidateCache clears all cached catalog entries after master/product/stock mutations.
+func (s *CatalogService) InvalidateCache() {
+	if s.brandsCache == nil {
+		return
+	}
+	s.brandsCache.InvalidateAll()
+	s.brandDropdownCache.InvalidateAll()
+	s.dropdownCache.InvalidateAll()
+	s.refCache.InvalidateAll()
+	s.refSetCache.InvalidateAll()
+	s.webCatalogCache.InvalidateAll()
+	s.webListCache.InvalidateAll()
+	s.webProductCache.InvalidateAll()
+	s.webSimilarCache.InvalidateAll()
+	s.prodDropdownCache.InvalidateAll()
 }
 
 func (s *CatalogService) requireRepo() error {
@@ -77,22 +140,26 @@ func (s *CatalogService) GetActiveBrands(ctx context.Context) ([]domain.Brand, e
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, err := s.repo.ListActiveBrands(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load brands", err)
-	}
-	return list, nil
+	return s.brandsCache.GetOrLoad(ctx, "active_brands", func(ctx context.Context) ([]domain.Brand, error) {
+		list, err := s.repo.ListActiveBrands(ctx)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load brands", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *CatalogService) GetBrandDropdown(ctx context.Context) ([]domain.BrandDropdownOption, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, err := s.repo.FindBrandDropdown(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load brand dropdown", err)
-	}
-	return list, nil
+	return s.brandDropdownCache.GetOrLoad(ctx, "brand_dropdown", func(ctx context.Context) ([]domain.BrandDropdownOption, error) {
+		list, err := s.repo.FindBrandDropdown(ctx)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load brand dropdown", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *CatalogService) GetBrandByID(ctx context.Context, ref string) (*domain.Brand, error) {
@@ -124,6 +191,7 @@ func (s *CatalogService) CreateBrand(ctx context.Context, input domain.Brand) (*
 	if err != nil {
 		return nil, apperror.Internal("Failed to create brand", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -146,6 +214,7 @@ func (s *CatalogService) UpdateBrand(ctx context.Context, ref string, patch map[
 	if err != nil {
 		return nil, apperror.Internal("Failed to update brand", err)
 	}
+	s.InvalidateCache()
 	return saved, nil
 }
 
@@ -156,6 +225,7 @@ func (s *CatalogService) DeleteBrand(ctx context.Context, ref string) error {
 	if err := s.repo.SoftDeleteBrand(ctx, ref); err != nil {
 		return apperror.Internal("Failed to delete brand", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -176,11 +246,13 @@ func (s *CatalogService) GetCategoryDropdown(ctx context.Context) ([]domain.Drop
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, err := s.repo.FindCategoryDropdown(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load category dropdown", err)
-	}
-	return list, nil
+	return s.dropdownCache.GetOrLoad(ctx, "categories", func(ctx context.Context) ([]domain.DropdownOption, error) {
+		list, err := s.repo.FindCategoryDropdown(ctx)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load category dropdown", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *CatalogService) GetCategoryByID(ctx context.Context, ref string) (*domain.Category, error) {
@@ -216,6 +288,7 @@ func (s *CatalogService) CreateCategory(ctx context.Context, input domain.Catego
 	if err != nil {
 		return nil, apperror.Internal("Failed to create category", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -240,6 +313,7 @@ func (s *CatalogService) UpdateCategory(ctx context.Context, ref string, patch m
 	if err != nil {
 		return nil, apperror.Internal("Failed to update category", err)
 	}
+	s.InvalidateCache()
 	return saved, nil
 }
 
@@ -250,6 +324,7 @@ func (s *CatalogService) DeleteCategory(ctx context.Context, ref string) error {
 	if err := s.repo.SoftDeleteCategory(ctx, ref); err != nil {
 		return apperror.Internal("Failed to delete category", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -270,11 +345,13 @@ func (s *CatalogService) GetSizeDropdown(ctx context.Context) ([]domain.Dropdown
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, err := s.repo.FindSizeDropdown(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load sizes dropdown", err)
-	}
-	return list, nil
+	return s.dropdownCache.GetOrLoad(ctx, "sizes", func(ctx context.Context) ([]domain.DropdownOption, error) {
+		list, err := s.repo.FindSizeDropdown(ctx)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load sizes dropdown", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *CatalogService) GetSizeByID(ctx context.Context, ref string) (*domain.Size, error) {
@@ -305,6 +382,7 @@ func (s *CatalogService) CreateSize(ctx context.Context, input domain.Size) (*do
 	if err != nil {
 		return nil, apperror.Internal("Failed to create size", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -330,6 +408,7 @@ func (s *CatalogService) UpdateSize(ctx context.Context, ref string, patch map[s
 	if err != nil {
 		return nil, apperror.Internal("Failed to update size", err)
 	}
+	s.InvalidateCache()
 	return saved, nil
 }
 
@@ -345,6 +424,7 @@ func (s *CatalogService) DeleteSize(ctx context.Context, ref string) error {
 	if err := s.repo.SoftDeleteSize(ctx, ref); err != nil {
 		return apperror.Internal("Failed to delete size", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -365,11 +445,13 @@ func (s *CatalogService) GetStockDropdown(ctx context.Context) ([]domain.Dropdow
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, err := s.repo.FindStockDropdown(ctx)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load stocks dropdown", err)
-	}
-	return list, nil
+	return s.dropdownCache.GetOrLoad(ctx, "stocks", func(ctx context.Context) ([]domain.DropdownOption, error) {
+		list, err := s.repo.FindStockDropdown(ctx)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load stocks dropdown", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *CatalogService) CreateStock(ctx context.Context, input domain.Stock) (*domain.Stock, error) {
@@ -388,6 +470,7 @@ func (s *CatalogService) CreateStock(ctx context.Context, input domain.Stock) (*
 	if err != nil {
 		return nil, apperror.Internal("Failed to create stock location", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -419,6 +502,7 @@ func (s *CatalogService) UpdateStock(ctx context.Context, ref string, patch map[
 	if err != nil {
 		return nil, apperror.Internal("Failed to update stock location", err)
 	}
+	s.InvalidateCache()
 	return saved, nil
 }
 
@@ -434,5 +518,6 @@ func (s *CatalogService) DeleteStock(ctx context.Context, ref string) error {
 	if err := s.repo.SoftDeleteStock(ctx, ref); err != nil {
 		return apperror.Internal("Failed to delete stock location", err)
 	}
+	s.InvalidateCache()
 	return nil
 }

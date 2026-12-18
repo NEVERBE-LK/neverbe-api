@@ -12,7 +12,11 @@ import (
 	"server/internal/response"
 )
 
-const claimsContextKey = "authClaims"
+const (
+	claimsContextKey       = "authClaims"
+	authVerifiedContextKey = "authVerifiedFromDB"
+	sessionTouchInterval   = 60 * time.Second
+)
 
 // RequireAuth validates the Bearer JWT signature and checks stateful session validity in MySQL.
 func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
@@ -34,9 +38,10 @@ func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
 		if db != nil {
 			var dbUserRef, dbRole string
 			var permsRaw []byte
+			var lastUsedAt sql.NullTime
 			err := db.QueryRowContext(
 				c.Request.Context(),
-				`SELECT u.ref, LOWER(u.role_ref), COALESCE(r.permissions, '[]')
+				`SELECT u.ref, LOWER(u.role_ref), COALESCE(r.permissions, '[]'), s.last_used_at
 				 FROM user_sessions s
 				 INNER JOIN users u ON u.id = s.user_id
 				 LEFT JOIN roles r ON r.id = u.role_id
@@ -44,7 +49,7 @@ func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
 				   AND u.status = 1 AND u.is_deleted = 0
 				 LIMIT 1`,
 				claims.SessionID, claims.UserID,
-			).Scan(&dbUserRef, &dbRole, &permsRaw)
+			).Scan(&dbUserRef, &dbRole, &permsRaw, &lastUsedAt)
 			if err == sql.ErrNoRows {
 				response.Error(c, http.StatusUnauthorized, "Unauthorized: Session revoked or expired", nil)
 				c.Abort()
@@ -61,11 +66,16 @@ func RequireAuth(jwtSecret string, db *sql.DB) gin.HandlerFunc {
 			if json.Unmarshal(permsRaw, &decoded) == nil {
 				claims.Permissions = decoded
 			}
-			_, _ = db.ExecContext(
-				c.Request.Context(),
-				`UPDATE user_sessions SET last_used_at = UTC_TIMESTAMP(3) WHERE jti = ?`,
-				claims.SessionID,
-			)
+			c.Set(authVerifiedContextKey, true)
+
+			// Throttle last_used_at writes to avoid InnoDB row-lock contention during concurrent bursts.
+			if !lastUsedAt.Valid || time.Since(lastUsedAt.Time) >= sessionTouchInterval {
+				_, _ = db.ExecContext(
+					c.Request.Context(),
+					`UPDATE user_sessions SET last_used_at = UTC_TIMESTAMP(3) WHERE jti = ?`,
+					claims.SessionID,
+				)
+			}
 		}
 
 		c.Set(claimsContextKey, claims)
@@ -91,7 +101,7 @@ func RequireAnyPermission(db *sql.DB, accepted ...string) gin.HandlerFunc {
 		role := strings.ToLower(claims.Role)
 		perms := claims.Permissions
 
-		if db != nil {
+		if db != nil && !c.GetBool(authVerifiedContextKey) {
 			var dbRole string
 			var status bool
 			var permsRaw []byte

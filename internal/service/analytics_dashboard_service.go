@@ -26,9 +26,10 @@ type AnalyticsService struct {
 	catalogRepo *repository.CatalogRepository
 	httpClient  *http.Client
 
-	cacheMu     sync.RWMutex
-	cachedAt    time.Time
-	cachedValue *domain.DashboardSummary
+	cacheMu        sync.RWMutex
+	summaryFetchMu sync.Mutex
+	cachedAt       time.Time
+	cachedValue    *domain.DashboardSummary
 }
 
 // NewAnalyticsService creates an AnalyticsService.
@@ -191,18 +192,37 @@ func parseFlexibleDateSL(raw string, endOfDay bool) (time.Time, error) {
 
 // ==================== Dashboard Methods ====================
 
+func (s *AnalyticsService) getCachedSummary() (*domain.DashboardSummary, bool) {
+	s.cacheMu.RLock()
+	defer s.cacheMu.RUnlock()
+	if s.cachedValue != nil && time.Since(s.cachedAt) < summaryCacheTTL {
+		return s.cachedValue, true
+	}
+	return nil, false
+}
+
 func (s *AnalyticsService) GetDashboardSummary(ctx context.Context, refresh bool) (*domain.DashboardSummary, error) {
 	if !refresh {
-		s.cacheMu.RLock()
-		if s.cachedValue != nil && time.Since(s.cachedAt) < summaryCacheTTL {
-			val := s.cachedValue
-			s.cacheMu.RUnlock()
+		if val, ok := s.getCachedSummary(); ok {
 			return val, nil
 		}
-		s.cacheMu.RUnlock()
+	}
+
+	s.summaryFetchMu.Lock()
+	defer s.summaryFetchMu.Unlock()
+
+	if !refresh {
+		if val, ok := s.getCachedSummary(); ok {
+			return val, nil
+		}
 	}
 
 	now := nowSL()
+	currStart, currEnd := slMonthBounds(now.Year(), now.Month())
+	prevLocal := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, slZone).AddDate(0, -1, 0)
+	prevStart, prevEnd := slMonthBounds(prevLocal.Year(), prevLocal.Month())
+	dayStart, dayEnd := slDayBounds(now)
+
 	var (
 		summary  domain.DashboardSummary
 		firstErr error
@@ -220,48 +240,58 @@ func (s *AnalyticsService) GetDashboardSummary(ctx context.Context, refresh bool
 		errMu.Unlock()
 	}
 
-	wg.Add(9)
+	// Fetch current-month orders once and derive Daily, MonthlyComparison, ProfitMargins,
+	// RevenueByCategory, and PopularItems from memory instead of running 6 redundant queries.
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
-		v, err := s.GetDailySnapshot(ctx)
-		recordErr(err)
-		summary.Daily = v
+		currOrders, err := s.repo.GetOrdersWithItemsInRange(ctx, currStart, currEnd, "", false, false)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		prevOrders, err := s.repo.GetOrdersWithItemsInRange(ctx, prevStart, prevEnd, "", false, false)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+
+		// Daily snapshot
+		var dayOrders []repository.OrderAnalyticsRow
+		for _, o := range currOrders {
+			if !o.CreatedAt.Before(dayStart) && !o.CreatedAt.After(dayEnd) {
+				dayOrders = append(dayOrders, o)
+			}
+		}
+		summary.Daily = aggregateOverview(dayOrders)
+
+		// Monthly comparison & profit margins
+		currOv := aggregateOverview(currOrders)
+		prevOv := aggregateOverview(prevOrders)
+		summary.MonthlyComparison = buildMonthlyComparison(currOv, prevOv)
+		summary.ProfitMargins = buildProfitMargins(currOv)
+
+		// Paid-order aggregations (Revenue by category & Popular items)
+		paidOrders := filterPaidAnalyticsOrders(currOrders)
+		summary.RevenueByCategory = buildRevenueByCategory(paidOrders)
+		pop, pErr := s.buildPopularItems(ctx, paidOrders, 10)
+		if pErr != nil {
+			recordErr(pErr)
+			return
+		}
+		summary.PopularItems = pop
 	}()
 	go func() {
 		defer wg.Done()
-		v, err := s.GetMonthlyComparison(ctx)
-		recordErr(err)
-		summary.MonthlyComparison = v
-	}()
-	go func() {
-		defer wg.Done()
-		v, err := s.GetYearlySalesPerformance(ctx, now.Year())
+		v, err := s.loadYearlySalesPerformance(ctx, now.Year())
 		recordErr(err)
 		summary.YearlyPerformance = v
 	}()
 	go func() {
 		defer wg.Done()
-		v, err := s.GetOrderStatusDistribution(ctx)
+		v, err := s.loadOrderStatusDistribution(ctx)
 		recordErr(err)
 		summary.OrderStatusDistribution = v
-	}()
-	go func() {
-		defer wg.Done()
-		v, err := s.GetProfitMargins(ctx)
-		recordErr(err)
-		summary.ProfitMargins = v
-	}()
-	go func() {
-		defer wg.Done()
-		v, err := s.GetRevenueByCategory(ctx)
-		recordErr(err)
-		summary.RevenueByCategory = v
-	}()
-	go func() {
-		defer wg.Done()
-		v, err := s.GetPopularItems(ctx, 10, int(now.Month())-1, now.Year())
-		recordErr(err)
-		summary.PopularItems = v
 	}()
 	go func() {
 		defer wg.Done()
@@ -290,6 +320,9 @@ func (s *AnalyticsService) GetDashboardSummary(ctx context.Context, refresh bool
 }
 
 func (s *AnalyticsService) GetDailySnapshot(ctx context.Context) (domain.DashboardOverview, error) {
+	if sum, ok := s.getCachedSummary(); ok {
+		return sum.Daily, nil
+	}
 	startUTC, endUTC := slDayBounds(nowSL())
 	orders, err := s.repo.GetOrdersWithItemsInRange(ctx, startUTC, endUTC, "", false, false)
 	if err != nil {
@@ -299,6 +332,9 @@ func (s *AnalyticsService) GetDailySnapshot(ctx context.Context) (domain.Dashboa
 }
 
 func (s *AnalyticsService) GetMonthlyComparison(ctx context.Context) (domain.MonthlyComparison, error) {
+	if sum, ok := s.getCachedSummary(); ok {
+		return sum.MonthlyComparison, nil
+	}
 	now := nowSL()
 	currStart, currEnd := slMonthBounds(now.Year(), now.Month())
 	prevLocal := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, slZone).AddDate(0, -1, 0)
@@ -312,10 +348,10 @@ func (s *AnalyticsService) GetMonthlyComparison(ctx context.Context) (domain.Mon
 	if err != nil {
 		return domain.MonthlyComparison{}, err
 	}
+	return buildMonthlyComparison(aggregateOverview(currOrders), aggregateOverview(prevOrders)), nil
+}
 
-	currOv := aggregateOverview(currOrders)
-	prevOv := aggregateOverview(prevOrders)
-
+func buildMonthlyComparison(currOv, prevOv domain.DashboardOverview) domain.MonthlyComparison {
 	calcPct := func(curr, prev float64) float64 {
 		if prev == 0 {
 			if curr > 0 {
@@ -342,10 +378,17 @@ func (s *AnalyticsService) GetMonthlyComparison(ctx context.Context) (domain.Mon
 			Revenue: calcPct(currOv.TotalNetSales, prevOv.TotalNetSales),
 			Profit:  calcPct(currOv.TotalProfit, prevOv.TotalProfit),
 		},
-	}, nil
+	}
 }
 
 func (s *AnalyticsService) GetOrderStatusDistribution(ctx context.Context) (domain.OrderStatusDistribution, error) {
+	if sum, ok := s.getCachedSummary(); ok {
+		return sum.OrderStatusDistribution, nil
+	}
+	return s.loadOrderStatusDistribution(ctx)
+}
+
+func (s *AnalyticsService) loadOrderStatusDistribution(ctx context.Context) (domain.OrderStatusDistribution, error) {
 	now := nowSL()
 	startUTC, endUTC := slMonthBounds(now.Year(), now.Month())
 	orders, err := s.repo.GetOrdersWithItemsInRange(ctx, startUTC, endUTC, "", true, false)
@@ -378,14 +421,19 @@ func (s *AnalyticsService) GetOrderStatusDistribution(ctx context.Context) (doma
 }
 
 func (s *AnalyticsService) GetProfitMargins(ctx context.Context) (domain.ProfitMargins, error) {
+	if sum, ok := s.getCachedSummary(); ok {
+		return sum.ProfitMargins, nil
+	}
 	now := nowSL()
 	startUTC, endUTC := slMonthBounds(now.Year(), now.Month())
 	orders, err := s.repo.GetOrdersWithItemsInRange(ctx, startUTC, endUTC, "", false, false)
 	if err != nil {
 		return domain.ProfitMargins{}, err
 	}
-	ov := aggregateOverview(orders)
+	return buildProfitMargins(aggregateOverview(orders)), nil
+}
 
+func buildProfitMargins(ov domain.DashboardOverview) domain.ProfitMargins {
 	var grossMargin, netMargin, aov float64
 	if ov.TotalGrossSales > 0 {
 		grossMargin = ((ov.TotalGrossSales - ov.TotalBuyingCost) / ov.TotalGrossSales) * 100
@@ -402,17 +450,34 @@ func (s *AnalyticsService) GetProfitMargins(ctx context.Context) (domain.ProfitM
 		NetMargin:       round2(netMargin),
 		OperatingMargin: round2(netMargin * 0.8),
 		AvgOrderValue:   round2(aov),
-	}, nil
+	}
+}
+
+func filterPaidAnalyticsOrders(orders []repository.OrderAnalyticsRow) []repository.OrderAnalyticsRow {
+	out := make([]repository.OrderAnalyticsRow, 0, len(orders))
+	for _, o := range orders {
+		switch strings.ToUpper(strings.TrimSpace(o.PaymentStatus)) {
+		case "PAID", "SUCCESS", "COMPLETED", "PARTIALLY REFUNDED":
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 func (s *AnalyticsService) GetRevenueByCategory(ctx context.Context) ([]domain.RevenueByCategoryItem, error) {
+	if sum, ok := s.getCachedSummary(); ok {
+		return sum.RevenueByCategory, nil
+	}
 	now := nowSL()
 	startUTC, endUTC := slMonthBounds(now.Year(), now.Month())
 	orders, err := s.repo.GetOrdersWithItemsInRange(ctx, startUTC, endUTC, "PAID", false, false)
 	if err != nil {
 		return nil, err
 	}
+	return buildRevenueByCategory(orders), nil
+}
 
+func buildRevenueByCategory(orders []repository.OrderAnalyticsRow) []domain.RevenueByCategoryItem {
 	catMap := make(map[string]*domain.RevenueByCategoryItem)
 	var totalRev float64
 	for _, o := range orders {
@@ -438,13 +503,20 @@ func (s *AnalyticsService) GetRevenueByCategory(ctx context.Context) ([]domain.R
 		out = append(out, *entry)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Revenue > out[j].Revenue })
-	return out, nil
+	return out
 }
 
 func (s *AnalyticsService) GetYearlySalesPerformance(ctx context.Context, year int) (domain.YearlySalesPerformance, error) {
 	if year <= 0 {
 		year = nowSL().Year()
 	}
+	if sum, ok := s.getCachedSummary(); ok && sum.YearlyPerformance.Year == year {
+		return sum.YearlyPerformance, nil
+	}
+	return s.loadYearlySalesPerformance(ctx, year)
+}
+
+func (s *AnalyticsService) loadYearlySalesPerformance(ctx context.Context, year int) (domain.YearlySalesPerformance, error) {
 	start := time.Date(year, 1, 1, 0, 0, 0, 0, slZone).UTC()
 	end := time.Date(year, 12, 31, 23, 59, 59, 999000000, slZone).UTC()
 	orders, err := s.repo.GetOrdersWithItemsInRange(ctx, start, end, "", false, false)
@@ -480,12 +552,20 @@ func (s *AnalyticsService) GetPopularItems(ctx context.Context, limit, jsMonth, 
 	if jsMonth < 0 || jsMonth > 11 {
 		jsMonth = int(now.Month()) - 1
 	}
+	if limit == 10 && year == now.Year() && jsMonth == int(now.Month())-1 {
+		if sum, ok := s.getCachedSummary(); ok {
+			return sum.PopularItems, nil
+		}
+	}
 	startUTC, endUTC := slMonthBounds(year, time.Month(jsMonth+1))
 	orders, err := s.repo.GetOrdersWithItemsInRange(ctx, startUTC, endUTC, "PAID", false, false)
 	if err != nil {
 		return nil, err
 	}
+	return s.buildPopularItems(ctx, orders, limit)
+}
 
+func (s *AnalyticsService) buildPopularItems(ctx context.Context, orders []repository.OrderAnalyticsRow, limit int) ([]domain.PopularItem, error) {
 	counts := make(map[string]int)
 	for _, o := range orders {
 		for _, it := range o.Items {

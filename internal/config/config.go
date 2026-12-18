@@ -54,10 +54,68 @@ type Config struct {
 	GooglePlacesAPIKey string
 	RecaptchaSecretKey string
 	EncryptionKey      string
-	WebBaseURL         string
-	ERPBaseURL         string
-	POSBaseURL         string
-	APIURL             string
+	WebBaseURL          string
+	ERPBaseURL          string
+	POSBaseURL          string
+	APIURL              string
+	GeoRestrictEnabled  bool
+	GeoAllowedCountries []string
+	EdgeGeoBypassToken  string
+}
+
+// DefaultGeoAllowedCountries returns ISO 3166-1 alpha-2 codes for Sri Lanka and major Sri Lankan
+// overseas employment and diaspora countries.
+func DefaultGeoAllowedCountries() []string {
+	return []string{
+		"LK", // Sri Lanka
+		"AE", // United Arab Emirates
+		"SA", // Saudi Arabia
+		"QA", // Qatar
+		"KW", // Kuwait
+		"OM", // Oman
+		"BH", // Bahrain
+		"JO", // Jordan
+		"IL", // Israel
+		"KR", // South Korea
+		"JP", // Japan
+		"SG", // Singapore
+		"MY", // Malaysia
+		"MV", // Maldives
+		"GB", // United Kingdom
+		"IT", // Italy
+		"DE", // Germany
+		"FR", // France
+		"RO", // Romania
+		"CY", // Cyprus
+		"CH", // Switzerland
+		"AU", // Australia
+		"NZ", // New Zealand
+		"CA", // Canada
+		"US", // United States
+	}
+}
+
+func resolveGeoAllowedCountries() []string {
+	if raw := strings.TrimSpace(os.Getenv("GEO_ALLOWED_COUNTRIES")); raw != "" {
+		parts := splitCSV(raw)
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if code := strings.ToUpper(strings.TrimSpace(p)); len(code) == 2 {
+				out = append(out, code)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return DefaultGeoAllowedCountries()
+}
+
+func resolveGeoRestrictEnabled(env string) bool {
+	if raw := strings.TrimSpace(os.Getenv("GEO_RESTRICT_ENABLED")); raw != "" {
+		return strings.EqualFold(raw, "true") || raw == "1"
+	}
+	return strings.EqualFold(env, "production")
 }
 
 // ProductionAllowedOrigins returns the production CORS origin whitelist across Storefront, ERP, and POS.
@@ -134,10 +192,13 @@ func Load() Config {
 		GooglePlacesAPIKey: strings.TrimSpace(os.Getenv("GOOGLE_PLACES_API_KEY")),
 		RecaptchaSecretKey: strings.TrimSpace(os.Getenv("RECAPTCHA_SECRET_KEY")),
 		EncryptionKey:      strings.TrimSpace(os.Getenv("ENCRYPTION_KEY")),
-		WebBaseURL:         NormalizeWebBaseURL(getEnv("WEB_BASE_URL", "https://neverbe.lk")),
-		ERPBaseURL:         strings.TrimRight(getEnv("ERP_BASE_URL", "https://erp.neverbe.lk"), "/"),
-		POSBaseURL:         strings.TrimRight(getEnv("POS_BASE_URL", "https://pos.neverbe.lk"), "/"),
-		APIURL:             strings.TrimRight(getEnv("API_URL", "https://api.neverbe.lk"), "/"),
+		WebBaseURL:          NormalizeWebBaseURL(getEnv("WEB_BASE_URL", "https://neverbe.lk")),
+		ERPBaseURL:          strings.TrimRight(getEnv("ERP_BASE_URL", "https://erp.neverbe.lk"), "/"),
+		POSBaseURL:          strings.TrimRight(getEnv("POS_BASE_URL", "https://pos.neverbe.lk"), "/"),
+		APIURL:              strings.TrimRight(getEnv("API_URL", "https://api.neverbe.lk"), "/"),
+		GeoRestrictEnabled:  resolveGeoRestrictEnabled(env),
+		GeoAllowedCountries: resolveGeoAllowedCountries(),
+		EdgeGeoBypassToken:  strings.TrimSpace(os.Getenv("EDGE_GEO_BYPASS_TOKEN")),
 	}
 }
 

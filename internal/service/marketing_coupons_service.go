@@ -26,11 +26,50 @@ type MarketingService struct {
 	repo        *repository.MarketingRepository
 	catalogRepo *repository.CatalogRepository
 	r2          *storage.R2Client
+
+	combosPageCache *ttlCache[string, map[string]any]
+	combosCache     *ttlCache[string, []domain.ComboProduct]
+	comboCache      *ttlCache[string, *domain.ComboProduct]
+	couponsCache    *ttlCache[string, []domain.Coupon]
+	promosCache     *ttlCache[string, []domain.Promotion]
 }
 
 // NewMarketingService creates a MarketingService.
 func NewMarketingService(repo *repository.MarketingRepository, catalogRepo *repository.CatalogRepository, r2 *storage.R2Client) *MarketingService {
-	return &MarketingService{repo: repo, catalogRepo: catalogRepo, r2: r2}
+	return &MarketingService{
+		repo:            repo,
+		catalogRepo:     catalogRepo,
+		r2:              r2,
+		combosPageCache: newTTLCache[string, map[string]any](0),
+		combosCache:     newTTLCache[string, []domain.ComboProduct](0),
+		comboCache:      newTTLCache[string, *domain.ComboProduct](0),
+		couponsCache:    newTTLCache[string, []domain.Coupon](0),
+		promosCache:     newTTLCache[string, []domain.Promotion](0),
+	}
+}
+
+// SetCacheTTL configures in-memory read cache TTLs for active promotions, combos, and coupons (0 disables caching).
+func (s *MarketingService) SetCacheTTL(ttl time.Duration) {
+	if s.combosPageCache == nil {
+		return
+	}
+	s.combosPageCache.SetTTL(ttl)
+	s.combosCache.SetTTL(ttl)
+	s.comboCache.SetTTL(ttl)
+	s.couponsCache.SetTTL(ttl)
+	s.promosCache.SetTTL(ttl)
+}
+
+// InvalidateCache clears cached combos, coupons, and promotions after mutations.
+func (s *MarketingService) InvalidateCache() {
+	if s.combosPageCache == nil {
+		return
+	}
+	s.combosPageCache.InvalidateAll()
+	s.combosCache.InvalidateAll()
+	s.comboCache.InvalidateAll()
+	s.couponsCache.InvalidateAll()
+	s.promosCache.InvalidateAll()
 }
 
 func (s *MarketingService) requireRepo() error {
@@ -57,72 +96,83 @@ func (s *MarketingService) ListCombos(ctx context.Context, page, size int, activ
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, total, err := s.repo.ListCombos(ctx, page, size, activeOnly)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load combos", err)
+	load := func(ctx context.Context) (map[string]any, error) {
+		list, total, err := s.repo.ListCombos(ctx, page, size, activeOnly)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load combos", err)
+		}
+		sz := size
+		if sz <= 0 {
+			sz = 20
+		}
+		totalPages := (total + sz - 1) / sz
+		return map[string]any{
+			"dataList":   list,
+			"rowCount":   total,
+			"total":      total,
+			"totalPages": totalPages,
+		}, nil
 	}
-	if size <= 0 {
-		size = 20
+	if !activeOnly {
+		return load(ctx)
 	}
-	totalPages := (total + size - 1) / size
-	return map[string]any{
-		"dataList":   list,
-		"rowCount":   total,
-		"total":      total,
-		"totalPages": totalPages,
-	}, nil
+	return s.combosPageCache.GetOrLoad(ctx, fmt.Sprintf("p=%d|s=%d", page, size), load)
 }
 
 func (s *MarketingService) ListActiveCombos(ctx context.Context) ([]domain.ComboProduct, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, _, err := s.repo.ListCombos(ctx, 1, 100, true)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load active combos", err)
-	}
-	return list, nil
+	return s.combosCache.GetOrLoad(ctx, "active_combos", func(ctx context.Context) ([]domain.ComboProduct, error) {
+		list, _, err := s.repo.ListCombos(ctx, 1, 100, true)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load active combos", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *MarketingService) GetCombo(ctx context.Context, id string) (*domain.ComboProduct, error) {
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	c, err := s.repo.FindComboByRef(ctx, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, apperror.NotFound("Combo not found")
-	}
-	if err != nil {
-		return nil, apperror.Internal("Failed to load combo", err)
-	}
-	if s.catalogRepo != nil && len(c.Items) > 0 {
-		refs := make([]string, 0, len(c.Items))
-		seen := make(map[string]struct{}, len(c.Items))
-		for _, it := range c.Items {
-			if it.ProductID == "" {
-				continue
-			}
-			if _, ok := seen[it.ProductID]; !ok {
-				seen[it.ProductID] = struct{}{}
-				refs = append(refs, it.ProductID)
-			}
+	return s.comboCache.GetOrLoad(ctx, id, func(ctx context.Context) (*domain.ComboProduct, error) {
+		c, err := s.repo.FindComboByRef(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, apperror.NotFound("Combo not found")
 		}
-		if len(refs) > 0 {
-			if products, pErr := s.catalogRepo.FindProductsByRefs(ctx, refs, true); pErr == nil {
-				byRef := make(map[string]domain.Product, len(products))
-				for _, p := range products {
-					byRef[p.ID] = p
+		if err != nil {
+			return nil, apperror.Internal("Failed to load combo", err)
+		}
+		if s.catalogRepo != nil && len(c.Items) > 0 {
+			refs := make([]string, 0, len(c.Items))
+			seen := make(map[string]struct{}, len(c.Items))
+			for _, it := range c.Items {
+				if it.ProductID == "" {
+					continue
 				}
-				for i := range c.Items {
-					if fullProd, ok := byRef[c.Items[i].ProductID]; ok {
-						prodCopy := fullProd
-						c.Items[i].Product = &prodCopy
+				if _, ok := seen[it.ProductID]; !ok {
+					seen[it.ProductID] = struct{}{}
+					refs = append(refs, it.ProductID)
+				}
+			}
+			if len(refs) > 0 {
+				if products, pErr := s.catalogRepo.FindProductsByRefs(ctx, refs, true); pErr == nil {
+					byRef := make(map[string]domain.Product, len(products))
+					for _, p := range products {
+						byRef[p.ID] = p
+					}
+					for i := range c.Items {
+						if fullProd, ok := byRef[c.Items[i].ProductID]; ok {
+							prodCopy := fullProd
+							c.Items[i].Product = &prodCopy
+						}
 					}
 				}
 			}
 		}
-	}
-	return c, nil
+		return c, nil
+	})
 }
 
 func (s *MarketingService) CreateCombo(ctx context.Context, input domain.ComboProduct, file *httputil.UploadedFile) (*domain.ComboProduct, error) {
@@ -144,6 +194,7 @@ func (s *MarketingService) CreateCombo(ctx context.Context, input domain.ComboPr
 	if err != nil {
 		return nil, apperror.Internal("Failed to create combo", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -207,6 +258,7 @@ func (s *MarketingService) UpdateCombo(ctx context.Context, id string, input dom
 	if err != nil {
 		return nil, apperror.Internal("Failed to update combo", err)
 	}
+	s.InvalidateCache()
 	return saved, nil
 }
 
@@ -221,6 +273,7 @@ func (s *MarketingService) DeleteCombo(ctx context.Context, id string) error {
 	if err != nil {
 		return apperror.Internal("Failed to delete combo", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
@@ -241,11 +294,13 @@ func (s *MarketingService) ListActiveCoupons(ctx context.Context) ([]domain.Coup
 	if err := s.requireRepo(); err != nil {
 		return nil, err
 	}
-	list, _, err := s.repo.ListCoupons(ctx, 1, 100, "", "", true)
-	if err != nil {
-		return nil, apperror.Internal("Failed to load active coupons", err)
-	}
-	return list, nil
+	return s.couponsCache.GetOrLoad(ctx, "active_coupons", func(ctx context.Context) ([]domain.Coupon, error) {
+		list, _, err := s.repo.ListCoupons(ctx, 1, 100, "", "", true)
+		if err != nil {
+			return nil, apperror.Internal("Failed to load active coupons", err)
+		}
+		return list, nil
+	})
 }
 
 func (s *MarketingService) GetCoupon(ctx context.Context, id string) (*domain.Coupon, error) {
@@ -276,6 +331,7 @@ func (s *MarketingService) CreateCoupon(ctx context.Context, input domain.Coupon
 	if err != nil {
 		return nil, apperror.Internal("Failed to create coupon", err)
 	}
+	s.InvalidateCache()
 	return created, nil
 }
 
@@ -368,6 +424,7 @@ func (s *MarketingService) UpdateCoupon(ctx context.Context, id string, patch ma
 	if err != nil {
 		return nil, apperror.Internal("Failed to update coupon", err)
 	}
+	s.InvalidateCache()
 	return updated, nil
 }
 
@@ -382,6 +439,7 @@ func (s *MarketingService) DeleteCoupon(ctx context.Context, id string) error {
 	if err != nil {
 		return apperror.Internal("Failed to delete coupon", err)
 	}
+	s.InvalidateCache()
 	return nil
 }
 
